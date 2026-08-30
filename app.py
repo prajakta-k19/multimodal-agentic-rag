@@ -120,7 +120,7 @@ with st.sidebar:
                     tmp.write(uf.read())
                     tmp_path = tmp.name
                 try:
-                    ingest_document(tmp_path)
+                    ingest_document(tmp_path, doc_name=uf.name)
                     st.session_state.ingested.append(uf.name)
                     st.success(f"✓ {uf.name}")
                 except Exception as e:

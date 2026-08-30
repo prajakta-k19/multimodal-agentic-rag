@@ -140,7 +140,7 @@ def extract_from_pptx(pptx_path):
     return texts, images
 
 
-def ingest_document(file_path):
+def ingest_document(file_path, doc_name=None)::
     ext = file_path.lower().rsplit(".", 1)[-1]
     if ext == "pdf":
         texts  = extract_text_from_pdf(file_path)
@@ -153,7 +153,7 @@ def ingest_document(file_path):
         print(f"Unsupported format: {ext}")
         return
 
-    doc_id, batch = os.path.basename(file_path), []
+    doc_id, batch = (doc_name or os.path.basename(file_path)), []
 
     for item in texts:
         for chunk in chunk_text(item["text"]):
