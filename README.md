@@ -28,7 +28,7 @@ Built as part of the **Enterprise Intelligence Layer** project at **Tata Steel S
 - **Mixture of Experts (MoE)** — Router agent delegates to specialised sub-agents based on query type
 - **Metadata-filtered retrieval** — each expert searches only its content type (text vs image chunks)
 - **Multi-turn conversation memory** — follow-up questions retain context via ADK `InMemorySessionService`
-- **Real-time streaming** — answers stream word by word like a native LLM interface
+- **Typewriter-style responses** — once the agent finishes reasoning, the answer is revealed word-by-word for a smoother reading experience
 - **Expert attribution** — every answer shows which expert (🔵 Text / 🟢 Visual / 🟡 Synthesis) responded
 - **Persistent vector store** — all ingested documents survive app restarts via Pinecone Cloud
 - **Deployed on Streamlit Cloud**
