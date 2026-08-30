@@ -140,7 +140,7 @@ def extract_from_pptx(pptx_path):
     return texts, images
 
 
-def ingest_document(file_path, doc_name=None)::
+def ingest_document(file_path, doc_name=None):
     ext = file_path.lower().rsplit(".", 1)[-1]
     if ext == "pdf":
         texts  = extract_text_from_pdf(file_path)
