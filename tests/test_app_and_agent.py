@@ -248,7 +248,17 @@ def test_empty_reply_and_html_escaping():
     assert "&lt;script&gt;" in body_xss
 
 
-def test_streamlit_decoupled_and_fastapi_endpoints():
+def test_auto_session_creation_when_missing():
+    ans, new_sid = agent.query_agent_with_session("   ", session_id="non-existent-sid", user_id="alice")
+    assert new_sid and new_sid != "non-existent-sid"
+    assert "Please enter a question" in ans
+
+    ensured = agent.ensure_session("missing-id-xyz", user_id="alice")
+    assert ensured != "missing-id-xyz"
+    assert agent.ensure_session(ensured, user_id="alice") == ensured
+
+
+def test_streamlit_decoupled_and_fastapi_auth_and_endpoints(tmp_path):
     tree = ast.parse(Path("app.py").read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -256,13 +266,94 @@ def test_streamlit_decoupled_and_fastapi_endpoints():
         elif isinstance(node, ast.ImportFrom):
             assert node.module != "agent"
 
-    tc = TestClient(api.app)
-    assert tc.get("/health").status_code == 200
+    with patch("api.CACHE_DIR", tmp_path):
+        tc = TestClient(api.app)
+        assert tc.get("/health").status_code == 200
 
-    with patch(
-        "api.ingest_document",
-        return_value={
-            "source": "doc.pdf",
+        # Unauthenticated requests must be rejected
+        assert tc.get("/documents").status_code == 401
+        assert tc.post("/chat", json={"question": "Hi"}).status_code == 401
+
+        # Register & login as alice and bob
+        r_reg_a = tc.post("/auth/register", json={"username": "alice", "password": "secret1"})
+        assert r_reg_a.status_code == 200
+        alice_token = r_reg_a.json()["access_token"]
+        alice_hdr = {"Authorization": f"Bearer {alice_token}"}
+
+        r_reg_b = tc.post("/auth/register", json={"username": "bob", "password": "secret2"})
+        assert r_reg_b.status_code == 200
+        bob_token = r_reg_b.json()["access_token"]
+        bob_hdr = {"Authorization": f"Bearer {bob_token}"}
+
+        # Wrong password rejected
+        assert tc.post("/auth/login", json={"username": "alice", "password": "wrong"}).status_code == 401
+
+        # Upload scoped strictly to authenticated user
+        with patch(
+            "api.ingest_document",
+            return_value={
+                "source": "doc.pdf",
+                "status": "success",
+                "text_chunks": 1,
+                "images_described": 0,
+                "vectors_upserted": 1,
+                "text_failed": 0,
+                "images_failed": 0,
+                "errors": [],
+            },
+        ) as m_ing:
+            r_up = tc.post(
+                "/upload",
+                headers=alice_hdr,
+                files={"file": ("doc.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+            )
+            assert r_up.status_code == 200
+            assert m_ing.call_args.kwargs["user_id"] == "alice"
+
+        # Bob's list/delete always passes user_id="bob", never "alice"
+        with patch(
+            "api.list_ingested_documents",
+            return_value={"documents": [], "count": 0, "user_id": "bob"},
+        ) as m_list:
+            assert tc.get("/documents", headers=bob_hdr).status_code == 200
+            assert m_list.call_args.kwargs["user_id"] == "bob"
+
+        with patch(
+            "api.delete_document",
+            return_value={"deleted": True, "source": "doc.pdf", "user_id": "bob"},
+        ) as m_del:
+            assert tc.delete("/documents/doc.pdf", headers=bob_hdr).json()["deleted"] is True
+            assert m_del.call_args.kwargs["user_id"] == "bob"
+
+        # Chat auto-creates session if missing and returns active session_id
+        with (
+            patch("api.ensure_session", return_value="auto-sess-99") as m_ens,
+            patch("api.query_agent_with_session", return_value=("🔵 Text Expert\n\nAnswer.", "auto-sess-99")),
+        ):
+            r_chat = tc.post(
+                "/chat",
+                headers=alice_hdr,
+                json={"question": "Hi", "session_id": "stale-sid"},
+            )
+            assert r_chat.status_code == 200
+            assert r_chat.json()["session_id"] == "auto-sess-99"
+            assert m_ens.call_args.kwargs["user_id"] == "alice"
+
+
+def test_upload_does_not_block_event_loop(tmp_path):
+    import threading
+    import time
+
+    import httpx
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_ingest(*args, **kwargs):
+        started.set()
+        release.wait(timeout=5.0)
+        return {
+            "source": "slow.pdf",
             "status": "success",
             "text_chunks": 1,
             "images_described": 0,
@@ -270,33 +361,38 @@ def test_streamlit_decoupled_and_fastapi_endpoints():
             "text_failed": 0,
             "images_failed": 0,
             "errors": [],
-        },
-    ):
-        r_up = tc.post(
-            "/upload",
-            data={"user_id": "alice"},
-            files={"file": ("doc.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
-        )
-        assert r_up.status_code == 200
-        assert r_up.json()["status"] == "success"
+        }
 
-    with patch(
-        "api.list_ingested_documents",
-        return_value={"documents": ["doc.pdf"], "count": 1, "user_id": "alice"},
-    ):
-        assert tc.get("/list", params={"user_id": "alice"}).json()["documents"] == ["doc.pdf"]
-        assert tc.get("/documents", params={"user_id": "alice"}).status_code == 200
+    async def _run():
+        with patch("api.CACHE_DIR", tmp_path), patch("api.ingest_document", side_effect=slow_ingest):
+            transport = httpx.ASGITransport(app=api.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                r_reg = await client.post("/auth/register", json={"username": "alice", "password": "secret1"})
+                hdr = {"Authorization": f"Bearer {r_reg.json()['access_token']}"}
 
-    with patch(
-        "api.delete_document",
-        return_value={"deleted": True, "source": "doc.pdf", "user_id": "alice"},
-    ):
-        assert tc.delete("/documents/doc.pdf", params={"user_id": "alice"}).json()["deleted"] is True
+                upload_task = asyncio.create_task(
+                    client.post(
+                        "/upload",
+                        headers=hdr,
+                        files={"file": ("slow.pdf", b"%PDF-1.4", "application/pdf")},
+                    )
+                )
+                # Wait until slow_ingest is actively blocking inside worker thread
+                for _ in range(50):
+                    if started.is_set():
+                        break
+                    await asyncio.sleep(0.02)
+                assert started.is_set()
 
-    with (
-        patch("api.create_session", return_value="sess-1"),
-        patch("api.query_agent", return_value="🔵 Text Expert\n\nAnswer."),
-    ):
-        r_chat = tc.post("/chat", json={"question": "Hi", "user_id": "alice"})
-        assert r_chat.status_code == 200
-        assert r_chat.json()["session_id"] == "sess-1"
+                # /health must still respond immediately while upload is in progress
+                t0 = time.monotonic()
+                r_health = await client.get("/health")
+                elapsed = time.monotonic() - t0
+                assert r_health.status_code == 200
+                assert elapsed < 0.5
+
+                release.set()
+                r_up = await upload_task
+                assert r_up.status_code == 200
+
+    asyncio.run(_run())
