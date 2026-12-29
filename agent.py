@@ -36,6 +36,14 @@ EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "gemini-embedding-001")
 EMBEDDING_DIM = int(os.getenv("EMBEDDING_DIM", "768"))
 PINECONE_INDEX = os.getenv("PINECONE_INDEX", "multimodal-rag")
 CACHE_DIR = Path(os.getenv("RAG_CACHE_DIR", "rag_cache"))
+MAX_UPLOAD_MB = float(os.getenv("MAX_UPLOAD_MB", "25"))
+MAX_UPLOAD_BYTES = int(MAX_UPLOAD_MB * 1024 * 1024)
+
+
+def sanitize_user_id(user_id: str | None) -> str:
+    """Normalize a user/workspace ID into a safe Pinecone namespace and ADK user ID."""
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", (user_id or "").strip()).strip("_")
+    return cleaned[:64] or "snti_user"
 
 # Lazily initialized clients (also patchable in tests)
 client = None
@@ -396,18 +404,31 @@ def extract_from_pptx(pptx_path):
     return texts, images
 
 
-def _delete_existing_source_vectors(idx, doc_id: str) -> None:
-    """Best-effort removal of stale vectors for doc_id before re-upsert."""
+def _delete_existing_source_vectors(idx, doc_id: str, namespace: str) -> None:
+    """Best-effort removal of stale vectors for doc_id in namespace before re-upsert."""
     try:
-        idx.delete(filter={"source": {"$eq": doc_id}})
+        idx.delete(filter={"source": {"$eq": doc_id}}, namespace=namespace)
     except Exception:
         pass
 
 
-def ingest_document(file_path, doc_name=None) -> dict:
+def delete_document(doc_id: str, user_id: str | None = None) -> dict:
+    """Delete all vectors for a given document in the user's Pinecone namespace."""
+    ns = sanitize_user_id(user_id)
+    try:
+        idx = _get_index()
+        idx.delete(filter={"source": {"$eq": doc_id}}, namespace=ns)
+        return {"deleted": True, "source": doc_id, "user_id": ns}
+    except Exception as e:
+        return {"deleted": False, "source": doc_id, "user_id": ns, "error": str(e)}
+
+
+def ingest_document(file_path, doc_name=None, user_id: str | None = None) -> dict:
     doc_id = doc_name or os.path.basename(file_path)
+    ns = sanitize_user_id(user_id)
     report = {
         "source": doc_id,
+        "user_id": ns,
         "status": "failed",
         "text_chunks": 0,
         "text_failed": 0,
@@ -419,6 +440,27 @@ def ingest_document(file_path, doc_name=None) -> dict:
     }
 
     ext = file_path.lower().rsplit(".", 1)[-1]
+    if ext not in {"pdf", "pptx", "docx"}:
+        msg = f"Unsupported format: {ext}"
+        report["errors"].append(msg)
+        print(msg)
+        return report
+
+    try:
+        file_size = os.path.getsize(file_path)
+        if file_size > MAX_UPLOAD_BYTES:
+            msg = (
+                f"File '{doc_id}' ({file_size / (1024 * 1024):.1f} MB) exceeds "
+                f"the {MAX_UPLOAD_MB:.0f} MB upload limit."
+            )
+            report["errors"].append(msg)
+            print(f"✗ {msg}")
+            return report
+    except OSError as e:
+        msg = f"Could not read file {doc_id}: {e}"
+        report["errors"].append(msg)
+        return report
+
     try:
         if ext == "pdf":
             texts = extract_text_from_pdf(file_path)
@@ -427,11 +469,6 @@ def ingest_document(file_path, doc_name=None) -> dict:
             texts, images = extract_from_pptx(file_path)
         elif ext == "docx":
             texts, images = extract_from_docx(file_path)
-        else:
-            msg = f"Unsupported format: {ext}"
-            report["errors"].append(msg)
-            print(msg)
-            return report
     except Exception as e:
         msg = f"Failed to parse {doc_id}: {e}"
         report["errors"].append(msg)
@@ -450,6 +487,7 @@ def ingest_document(file_path, doc_name=None) -> dict:
                     "values": emb,
                     "metadata": {
                         "source": doc_id,
+                        "user_id": ns,
                         "page": item["page"],
                         "type": "text",
                         "content": chunk,
@@ -484,6 +522,7 @@ def ingest_document(file_path, doc_name=None) -> dict:
                 "values": emb,
                 "metadata": {
                     "source": doc_id,
+                    "user_id": ns,
                     "page": img["page"],
                     "type": "image",
                     "content": desc,
@@ -497,9 +536,9 @@ def ingest_document(file_path, doc_name=None) -> dict:
     if batch:
         try:
             idx = _get_index()
-            _delete_existing_source_vectors(idx, doc_id)
+            _delete_existing_source_vectors(idx, doc_id, namespace=ns)
             for i in range(0, len(batch), 100):
-                idx.upsert(vectors=batch[i : i + 100])
+                idx.upsert(vectors=batch[i : i + 100], namespace=ns)
             report["vectors_upserted"] = len(batch)
         except Exception as e:
             report["errors"].append(f"Pinecone upsert failed: {e}")
@@ -509,7 +548,7 @@ def ingest_document(file_path, doc_name=None) -> dict:
 
         has_failures = report["text_failed"] > 0 or report["images_failed"] > 0 or len(report["errors"]) > 0
         report["status"] = "partial" if has_failures else "success"
-        print(f"✓ {len(batch)} vectors ingested from: {doc_id} (status={report['status']})")
+        print(f"✓ {len(batch)} vectors ingested from: {doc_id} (ns={ns}, status={report['status']})")
     else:
         report["status"] = "failed"
         if not report["errors"]:
@@ -519,7 +558,7 @@ def ingest_document(file_path, doc_name=None) -> dict:
     return report
 
 
-def batch_ingest(folder_path):
+def batch_ingest(folder_path, user_id: str | None = None):
     files = [
         os.path.join(folder_path, f)
         for f in os.listdir(folder_path)
@@ -530,7 +569,7 @@ def batch_ingest(folder_path):
     for i, fp in enumerate(files):
         print(f"\n[{i+1}/{len(files)}] {fp}")
         try:
-            reports.append(ingest_document(fp))
+            reports.append(ingest_document(fp, user_id=user_id))
         except QuotaExhaustedError as e:
             print(f"✗ Stopping batch ingestion — {e}")
             break
@@ -544,13 +583,19 @@ def batch_ingest(folder_path):
 #  PINECONE RETRIEVAL FUNCTIONS (called directly by code)
 # ════════════════════════════════════════════════════════════════
 
-def _pinecone_search(query: str, type_filter: str | None, top_k: int) -> dict:
-    """Shared helper — Pinecone query with optional metadata filter."""
+def _pinecone_search(
+    query: str,
+    type_filter: str | None,
+    top_k: int,
+    user_id: str | None = None,
+) -> dict:
+    """Shared helper — Pinecone query with optional metadata filter and user namespace."""
+    ns = sanitize_user_id(user_id)
     emb = get_embedding(query)
     if not emb:
         return {"error": "Embedding failed — try again shortly.", "results": []}
 
-    kwargs: dict = dict(vector=emb, top_k=top_k, include_metadata=True)
+    kwargs: dict = dict(vector=emb, top_k=top_k, include_metadata=True, namespace=ns)
     if type_filter:
         kwargs["filter"] = {"type": {"$eq": type_filter}}
 
@@ -572,38 +617,41 @@ def _pinecone_search(query: str, type_filter: str | None, top_k: int) -> dict:
     }
 
 
-def search_text_chunks(query: str) -> dict:
+def search_text_chunks(query: str, user_id: str | None = None) -> dict:
     """Search only prose/text passages from uploaded documents."""
-    return _pinecone_search(query, type_filter="text", top_k=5)
+    return _pinecone_search(query, type_filter="text", top_k=5, user_id=user_id)
 
 
-def search_image_chunks(query: str) -> dict:
+def search_image_chunks(query: str, user_id: str | None = None) -> dict:
     """Search only image/diagram descriptions from uploaded documents."""
-    return _pinecone_search(query, type_filter="image", top_k=5)
+    return _pinecone_search(query, type_filter="image", top_k=5, user_id=user_id)
 
 
-def search_all_chunks(query: str) -> dict:
+def search_all_chunks(query: str, user_id: str | None = None) -> dict:
     """Search ALL content (text + images) with a wider net (top-10)."""
-    return _pinecone_search(query, type_filter=None, top_k=10)
+    return _pinecone_search(query, type_filter=None, top_k=10, user_id=user_id)
 
 
-def list_ingested_documents() -> dict:
-    """Return all documents currently in the knowledge base."""
+def list_ingested_documents(user_id: str | None = None) -> dict:
+    """Return all documents currently in the user's knowledge base namespace."""
+    ns = sanitize_user_id(user_id)
     try:
         dummy_emb = get_embedding("list all documents")
         if not dummy_emb:
-            return {"documents": [], "count": 0}
-        results = _get_index().query(vector=dummy_emb, top_k=200, include_metadata=True)
+            return {"documents": [], "count": 0, "user_id": ns}
+        results = _get_index().query(
+            vector=dummy_emb, top_k=200, include_metadata=True, namespace=ns
+        )
         sources = sorted({
             m.metadata["source"]
             for m in results.matches
             if m.metadata.get("source")
         })
-        return {"documents": sources, "count": len(sources)}
+        return {"documents": sources, "count": len(sources), "user_id": ns}
     except QuotaExhaustedError:
         raise
     except Exception as e:
-        return {"error": str(e), "documents": [], "count": 0}
+        return {"error": str(e), "documents": [], "count": 0, "user_id": ns}
 
 
 # ════════════════════════════════════════════════════════════════
@@ -790,25 +838,28 @@ def _format_retrieved_context(search_result: dict) -> str:
     return "\n\n".join(lines)
 
 
-async def _create_session_async() -> str:
+async def _create_session_async(user_id: str | None = None) -> str:
+    uid = sanitize_user_id(user_id)
     session = await _session_service.create_session(
         app_name=APP_NAME,
-        user_id=USER_ID,
+        user_id=uid,
         state={},
     )
     return session.id
 
 
-async def _run_router_async(question: str, session_id: str) -> RouteDecision:
+async def _run_router_async(question: str, session_id: str, user_id: str | None = None) -> RouteDecision:
+    uid = sanitize_user_id(user_id)
     content = types.Content(role="user", parts=[types.Part(text=question)])
     async for event in _router_runner.run_async(
-        user_id=USER_ID,
+        user_id=uid,
         session_id=session_id,
         new_message=content,
     ):
         if event.is_final_response() and event.content and event.content.parts:
             raw = event.content.parts[0].text or ""
-            return _parse_route_decision(raw, question)
+            if raw.strip():
+                return _parse_route_decision(raw, question)
     return RouteDecision(expert="synthesis_expert", search_query=question, context_summary="")
 
 
@@ -817,11 +868,13 @@ async def _run_expert_async(
     question: str,
     search_result: dict,
     context_summary: str,
+    user_id: str | None = None,
 ) -> str:
+    uid = sanitize_user_id(user_id)
     expert_app = f"{APP_NAME}_{expert_name}"
     expert_session = await _session_service.create_session(
         app_name=expert_app,
-        user_id=USER_ID,
+        user_id=uid,
         state={},
     )
 
@@ -835,19 +888,26 @@ async def _run_expert_async(
     content = types.Content(role="user", parts=[types.Part(text=prompt)])
     runner = _expert_runners[expert_name]
     async for event in runner.run_async(
-        user_id=USER_ID,
+        user_id=uid,
         session_id=expert_session.id,
         new_message=content,
     ):
         if event.is_final_response() and event.content and event.content.parts:
-            return event.content.parts[0].text or ""
+            text = (event.content.parts[0].text or "").strip()
+            if text:
+                return text
     return "The agent did not produce a response. Please try again."
 
 
-async def _append_router_answer_async(session_id: str, answer_text: str) -> None:
+async def _append_router_answer_async(
+    session_id: str,
+    answer_text: str,
+    user_id: str | None = None,
+) -> None:
+    uid = sanitize_user_id(user_id)
     session = await _session_service.get_session(
         app_name=APP_NAME,
-        user_id=USER_ID,
+        user_id=uid,
         session_id=session_id,
     )
     if session is None:
@@ -859,14 +919,23 @@ async def _append_router_answer_async(session_id: str, answer_text: str) -> None
     await _session_service.append_event(session=session, event=event)
 
 
-async def _query_agent_async(question: str, session_id: str) -> str:
+async def _query_agent_async(
+    question: str,
+    session_id: str,
+    user_id: str | None = None,
+) -> str:
+    if not question or not question.strip():
+        return "🔵 Text Expert\n\nPlease enter a question about your uploaded documents."
+
+    uid = sanitize_user_id(user_id)
+
     # Generation call 1: ADK Router classifies query and builds search_query
     route = await _run_async_with_retry(
-        lambda: _run_router_async(question, session_id)
+        lambda: _run_router_async(question, session_id, user_id=uid)
     )
 
     if route.expert == "list_documents":
-        docs_info = list_ingested_documents()
+        docs_info = list_ingested_documents(user_id=uid)
         docs = docs_info.get("documents", [])
         if docs:
             body = "Available documents in the knowledge base:\n" + "\n".join(
@@ -875,16 +944,16 @@ async def _query_agent_async(question: str, session_id: str) -> str:
         else:
             body = "No documents are currently ingested in the knowledge base."
         formatted = f"🔵 Text Expert\n\n{body}"
-        await _append_router_answer_async(session_id, formatted)
+        await _append_router_answer_async(session_id, formatted, user_id=uid)
         return formatted
 
     # Code performs retrieval (0 generation calls)
     if route.expert == "text_expert":
-        search_result = search_text_chunks(route.search_query)
+        search_result = search_text_chunks(route.search_query, user_id=uid)
     elif route.expert == "visual_expert":
-        search_result = search_image_chunks(route.search_query)
+        search_result = search_image_chunks(route.search_query, user_id=uid)
     else:
-        search_result = search_all_chunks(route.search_query)
+        search_result = search_all_chunks(route.search_query, user_id=uid)
 
     # Generation call 2: Chosen ADK Expert answers directly
     answer_body = await _run_async_with_retry(
@@ -893,12 +962,15 @@ async def _query_agent_async(question: str, session_id: str) -> str:
             question,
             search_result,
             route.context_summary,
+            user_id=uid,
         )
     )
+    if not answer_body or not answer_body.strip():
+        answer_body = "The agent did not produce a response. Please try again."
 
     badge = _EXPERT_BADGES.get(route.expert, "🟡 Synthesis Expert")
     formatted = f"{badge}\n\n{answer_body.strip()}"
-    await _append_router_answer_async(session_id, formatted)
+    await _append_router_answer_async(session_id, formatted, user_id=uid)
     return formatted
 
 
@@ -915,11 +987,11 @@ def _run_async(coro):
     return future.result()
 
 
-def create_session() -> str:
+def create_session(user_id: str | None = None) -> str:
     """Create a new ADK session and return its ID."""
-    return _run_async(_create_session_async())
+    return _run_async(_create_session_async(user_id=user_id))
 
 
-def query_agent(question: str, session_id: str) -> str:
+def query_agent(question: str, session_id: str, user_id: str | None = None) -> str:
     """Route a question through the ADK MoE router and return the final answer."""
-    return _run_async(_query_agent_async(question, session_id))
+    return _run_async(_query_agent_async(question, session_id, user_id=user_id))

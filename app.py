@@ -3,14 +3,24 @@
 #  Run: python -m streamlit run app.py
 # ────────────────────────────────────────────────────────────────
 
+import html
 import os
 import re
-import time
 import tempfile
+import time
 
 import streamlit as st
 
-from agent import create_session, ingest_document, list_ingested_documents, query_agent
+from agent import (
+    MAX_UPLOAD_BYTES,
+    MAX_UPLOAD_MB,
+    create_session,
+    delete_document,
+    ingest_document,
+    list_ingested_documents,
+    query_agent,
+    sanitize_user_id,
+)
 
 # ── Page config ──────────────────────────────────────────────────
 st.set_page_config(
@@ -35,44 +45,38 @@ st.markdown(
 
 
 # ════════════════════════════════════════════════════════════════
-#  BADGE EXTRACTION  (robust — handles both newline and same-line)
+#  BADGE EXTRACTION & HTML SAFETY
 # ════════════════════════════════════════════════════════════════
 
-# Maps badge label → CSS class
 _BADGES = [
-    ("🔵 Text Expert",     "badge-text"),
-    ("🟢 Visual Expert",   "badge-visual"),
-    ("🟡 Synthesis Expert","badge-synth"),
+    ("🔵 Text Expert", "badge-text"),
+    ("🟢 Visual Expert", "badge-visual"),
+    ("🟡 Synthesis Expert", "badge-synth"),
 ]
 
-def _extract_badge(raw: str) -> tuple[str, str]:
-    """Return (badge_html, answer_body) from a raw router response.
+_EMPTY_REPLY_FALLBACK = "The agent did not produce a response. Please try again."
 
-    Handles all three separator styles the LLM might produce:
-      • "🔵 Text Expert\\nAnswer..."          (badge on own line)
-      • "🔵 Text Expert\\n\\nAnswer..."       (badge + blank line)
-      • "🔵 Text Expert | Answer..."          (badge + pipe separator)
-      • "🔵 Text Expert Answer..."            (badge fused with answer)
-    """
+
+def _extract_badge(raw: str | None) -> tuple[str, str]:
+    """Return (badge_html, escaped_answer_body) from a raw router response."""
+    text = (raw or "").strip()
+    if not text:
+        return "", _EMPTY_REPLY_FALLBACK
+
     for label, css in _BADGES:
-        if not raw.startswith(label):
+        if not text.startswith(label):
             continue
-        # Strip the label then any leading whitespace / pipe / newlines
-        remainder = raw[len(label):]
-        remainder = re.sub(r"^[\s|]+", "", remainder)
-        badge_html = f'<span class="{css}">{label}</span><br>'
-        return badge_html, remainder.strip()
-    # No badge found — return as-is
-    return "", raw
+        remainder = text[len(label):]
+        remainder = re.sub(r"^[\s|]+", "", remainder).strip()
+        badge_html = f'<span class="{css}">{html.escape(label)}</span><br>'
+        safe_body = html.escape(remainder) if remainder else _EMPTY_REPLY_FALLBACK
+        return badge_html, safe_body
+
+    return "", html.escape(text)
 
 
 def _stream_words(text: str, delay: float = 0.035):
-    """Yield text word by word to create a typewriter streaming effect.
-
-    delay=0.035s ≈ 28 words/second — fast enough to feel snappy,
-    slow enough that the streaming is clearly visible.
-    For long responses (>300 words) the delay is halved automatically.
-    """
+    """Yield text word by word to create a typewriter streaming effect."""
     words = text.split(" ")
     if len(words) > 300:
         delay = delay / 2
@@ -81,16 +85,22 @@ def _stream_words(text: str, delay: float = 0.035):
         time.sleep(delay)
 
 
+# ── Session state initialization ─────────────────────────────────
+if "user_id" not in st.session_state:
+    st.session_state.user_id = "snti_user"
 
 if "session_id" not in st.session_state:
-    st.session_state.session_id = create_session()
+    st.session_state.session_id = create_session(user_id=st.session_state.user_id)
 
 if "messages" not in st.session_state:
-    # Each message: {"role": "user"|"assistant", "content": str, "raw": str}
+    # Each message: {"role": "user"|"assistant", "badge_html": str, "content": str}
     st.session_state.messages = []
 
 if "ingested" not in st.session_state:
     st.session_state.ingested = []
+
+if "kb_documents" not in st.session_state:
+    st.session_state.kb_documents = []
 
 
 # ════════════════════════════════════════════════════════════════
@@ -101,8 +111,28 @@ with st.sidebar:
     st.caption("Multimodal Agentic RAG · Mixture of Experts")
     st.divider()
 
+    # ── User / Workspace isolation ──────────────────────────────
+    st.subheader("👤 Workspace / User")
+    entered_user = st.text_input(
+        "User ID",
+        value=st.session_state.user_id,
+        help="Documents and chat history are isolated per User ID.",
+        label_visibility="collapsed",
+    )
+    normalized_user = sanitize_user_id(entered_user)
+    if normalized_user != st.session_state.user_id:
+        st.session_state.user_id = normalized_user
+        st.session_state.messages = []
+        st.session_state.ingested = []
+        st.session_state.kb_documents = []
+        st.session_state.session_id = create_session(user_id=normalized_user)
+        st.rerun()
+
+    st.divider()
+
     # ── Upload & ingest ─────────────────────────────────────────
     st.subheader("📁 Upload Documents")
+    st.caption(f"PDF, PPTX, or DOCX (max {MAX_UPLOAD_MB:.0f} MB per file)")
     uploaded_files = st.file_uploader(
         "PDF, PPTX, or DOCX",
         type=["pdf", "pptx", "docx"],
@@ -115,17 +145,30 @@ with st.sidebar:
             progress = st.progress(0, text="Starting…")
             any_ingested = False
             for idx, uf in enumerate(uploaded_files):
-                ext = uf.name.rsplit(".", 1)[-1]
                 progress.progress(idx / len(uploaded_files), text=f"Processing {uf.name}…")
+                if uf.size > MAX_UPLOAD_BYTES:
+                    st.error(
+                        f"✗ {uf.name}: file size ({uf.size / (1024 * 1024):.1f} MB) "
+                        f"exceeds {MAX_UPLOAD_MB:.0f} MB limit."
+                    )
+                    continue
+
+                ext = uf.name.rsplit(".", 1)[-1]
                 with tempfile.NamedTemporaryFile(delete=False, suffix=f".{ext}") as tmp:
                     tmp.write(uf.read())
                     tmp_path = tmp.name
                 try:
-                    report = ingest_document(tmp_path, doc_name=uf.name)
+                    report = ingest_document(
+                        tmp_path,
+                        doc_name=uf.name,
+                        user_id=st.session_state.user_id,
+                    )
                     status = (report or {}).get("status", "failed")
                     if status == "success":
                         if uf.name not in st.session_state.ingested:
                             st.session_state.ingested.append(uf.name)
+                        if uf.name not in st.session_state.kb_documents:
+                            st.session_state.kb_documents.append(uf.name)
                         any_ingested = True
                         st.success(
                             f"✓ {uf.name} ({report['text_chunks']} text, "
@@ -134,6 +177,8 @@ with st.sidebar:
                     elif status == "partial":
                         if uf.name not in st.session_state.ingested:
                             st.session_state.ingested.append(uf.name)
+                        if uf.name not in st.session_state.kb_documents:
+                            st.session_state.kb_documents.append(uf.name)
                         any_ingested = True
                         st.warning(
                             f"⚠️ {uf.name} partially ingested "
@@ -151,10 +196,8 @@ with st.sidebar:
             progress.progress(1.0, text="Done!")
 
             if any_ingested:
-                # Clear conversation so old answers don't bleed into
-                # questions about the newly ingested document
                 st.session_state.messages = []
-                st.session_state.session_id = create_session()
+                st.session_state.session_id = create_session(user_id=st.session_state.user_id)
                 st.toast("📄 Document(s) ingested — conversation reset.", icon="✅")
                 st.rerun()
 
@@ -164,18 +207,34 @@ with st.sidebar:
     st.subheader("📋 Knowledge Base")
     if st.button("Refresh document list", use_container_width=True):
         with st.spinner("Fetching…"):
-            result = list_ingested_documents()
-        if result.get("documents"):
-            st.caption(f"{result['count']} document(s) available:")
-            for doc in result["documents"]:
-                st.markdown(f"&nbsp;&nbsp;• `{doc}`", unsafe_allow_html=True)
-        else:
-            st.info("No documents ingested yet.")
+            result = list_ingested_documents(user_id=st.session_state.user_id)
+        st.session_state.kb_documents = result.get("documents", [])
+
+    if st.session_state.kb_documents:
+        st.caption(f"{len(st.session_state.kb_documents)} document(s) in `{st.session_state.user_id}`:")
+        for doc in list(st.session_state.kb_documents):
+            col_name, col_del = st.columns([4, 1])
+            col_name.markdown(f"• `{doc}`")
+            if col_del.button("🗑️", key=f"del_{doc}", help=f"Delete {doc}"):
+                res = delete_document(doc, user_id=st.session_state.user_id)
+                if res.get("deleted"):
+                    st.session_state.kb_documents = [
+                        d for d in st.session_state.kb_documents if d != doc
+                    ]
+                    st.session_state.ingested = [
+                        d for d in st.session_state.ingested if d != doc
+                    ]
+                    st.toast(f"Deleted {doc}", icon="🗑️")
+                    st.rerun()
+                else:
+                    st.error(f"Delete failed: {res.get('error', 'Unknown error')}")
+    else:
+        st.info("No documents loaded. Click Refresh or ingest a file.")
 
     if st.session_state.ingested:
         st.caption("Ingested this session:")
         for name in st.session_state.ingested:
-            st.markdown(f"&nbsp;&nbsp;• {name}", unsafe_allow_html=True)
+            st.markdown(f"• `{name}`")
 
     st.divider()
 
@@ -183,7 +242,7 @@ with st.sidebar:
     st.subheader("⚙️ Controls")
     if st.button("🗑️ Clear Conversation", use_container_width=True):
         st.session_state.messages = []
-        st.session_state.session_id = create_session()
+        st.session_state.session_id = create_session(user_id=st.session_state.user_id)
         st.rerun()
 
     st.divider()
@@ -207,19 +266,25 @@ st.caption(
 # ── Render history ───────────────────────────────────────────────
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
-        st.markdown(msg["content"], unsafe_allow_html=True)
+        if msg.get("badge_html"):
+            st.markdown(msg["badge_html"], unsafe_allow_html=True)
+        st.markdown(msg["content"])
 
 # ── Chat input ───────────────────────────────────────────────────
 if prompt := st.chat_input("Ask anything about your uploaded documents…"):
 
     with st.chat_message("user"):
         st.markdown(prompt)
-    st.session_state.messages.append({"role": "user", "content": prompt})
+    st.session_state.messages.append({"role": "user", "badge_html": "", "content": prompt})
 
     with st.chat_message("assistant"):
         with st.spinner("Routing to expert…"):
             try:
-                raw_answer = query_agent(prompt, st.session_state.session_id)
+                raw_answer = query_agent(
+                    prompt,
+                    st.session_state.session_id,
+                    user_id=st.session_state.user_id,
+                )
                 badge_html, answer_body = _extract_badge(raw_answer)
                 error_display = None
             except Exception as e:
@@ -238,17 +303,17 @@ if prompt := st.chat_input("Ask anything about your uploaded documents…"):
                         "This usually clears in 30–60 seconds — please try again."
                     )
                 else:
-                    error_display = f"❌ **Unexpected error:** {err}"
+                    error_display = f"❌ **Unexpected error:** {html.escape(err)}"
 
         if error_display:
-            # Errors shown immediately — no streaming
             st.markdown(error_display)
-            display = error_display
+            saved_badge, saved_body = "", error_display
         else:
-            # Show expert badge chip instantly, then stream the answer body
             if badge_html:
                 st.markdown(badge_html, unsafe_allow_html=True)
             streamed = st.write_stream(_stream_words(answer_body))
-            display = badge_html + streamed
+            saved_badge, saved_body = badge_html, (streamed or answer_body)
 
-    st.session_state.messages.append({"role": "assistant", "content": display})
+    st.session_state.messages.append(
+        {"role": "assistant", "badge_html": saved_badge, "content": saved_body}
+    )
