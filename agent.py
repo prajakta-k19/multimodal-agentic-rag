@@ -919,19 +919,34 @@ async def _append_router_answer_async(
     await _session_service.append_event(session=session, event=event)
 
 
-async def _query_agent_async(
-    question: str,
-    session_id: str,
-    user_id: str | None = None,
-) -> str:
-    if not question or not question.strip():
-        return "🔵 Text Expert\n\nPlease enter a question about your uploaded documents."
-
+async def _ensure_session_async(session_id: str | None, user_id: str | None = None) -> str:
+    """Return existing session_id if valid for user_id, otherwise create a new session."""
     uid = sanitize_user_id(user_id)
+    if session_id and session_id.strip():
+        existing = await _session_service.get_session(
+            app_name=APP_NAME,
+            user_id=uid,
+            session_id=session_id,
+        )
+        if existing is not None:
+            return session_id
+    return await _create_session_async(user_id=uid)
+
+
+async def _query_agent_with_session_async(
+    question: str,
+    session_id: str | None,
+    user_id: str | None = None,
+) -> tuple[str, str]:
+    uid = sanitize_user_id(user_id)
+    active_sid = await _ensure_session_async(session_id, user_id=uid)
+
+    if not question or not question.strip():
+        return "🔵 Text Expert\n\nPlease enter a question about your uploaded documents.", active_sid
 
     # Generation call 1: ADK Router classifies query and builds search_query
     route = await _run_async_with_retry(
-        lambda: _run_router_async(question, session_id, user_id=uid)
+        lambda: _run_router_async(question, active_sid, user_id=uid)
     )
 
     if route.expert == "list_documents":
@@ -944,8 +959,8 @@ async def _query_agent_async(
         else:
             body = "No documents are currently ingested in the knowledge base."
         formatted = f"🔵 Text Expert\n\n{body}"
-        await _append_router_answer_async(session_id, formatted, user_id=uid)
-        return formatted
+        await _append_router_answer_async(active_sid, formatted, user_id=uid)
+        return formatted, active_sid
 
     # Code performs retrieval (0 generation calls)
     if route.expert == "text_expert":
@@ -970,8 +985,17 @@ async def _query_agent_async(
 
     badge = _EXPERT_BADGES.get(route.expert, "🟡 Synthesis Expert")
     formatted = f"{badge}\n\n{answer_body.strip()}"
-    await _append_router_answer_async(session_id, formatted, user_id=uid)
-    return formatted
+    await _append_router_answer_async(active_sid, formatted, user_id=uid)
+    return formatted, active_sid
+
+
+async def _query_agent_async(
+    question: str,
+    session_id: str | None,
+    user_id: str | None = None,
+) -> str:
+    answer, _ = await _query_agent_with_session_async(question, session_id, user_id=user_id)
+    return answer
 
 
 # ════════════════════════════════════════════════════════════════
@@ -992,6 +1016,20 @@ def create_session(user_id: str | None = None) -> str:
     return _run_async(_create_session_async(user_id=user_id))
 
 
-def query_agent(question: str, session_id: str, user_id: str | None = None) -> str:
+def ensure_session(session_id: str | None, user_id: str | None = None) -> str:
+    """Ensure session_id exists for user_id, creating a new one if missing."""
+    return _run_async(_ensure_session_async(session_id, user_id=user_id))
+
+
+def query_agent_with_session(
+    question: str,
+    session_id: str | None = None,
+    user_id: str | None = None,
+) -> tuple[str, str]:
+    """Route a question and return (answer, active_session_id)."""
+    return _run_async(_query_agent_with_session_async(question, session_id, user_id=user_id))
+
+
+def query_agent(question: str, session_id: str | None, user_id: str | None = None) -> str:
     """Route a question through the ADK MoE router and return the final answer."""
     return _run_async(_query_agent_async(question, session_id, user_id=user_id))

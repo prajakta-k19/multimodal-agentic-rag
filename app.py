@@ -17,17 +17,48 @@ MAX_UPLOAD_MB = float(os.getenv("MAX_UPLOAD_MB", "25"))
 MAX_UPLOAD_BYTES = int(MAX_UPLOAD_MB * 1024 * 1024)
 
 
-def sanitize_user_id(user_id: str | None) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", (user_id or "").strip()).strip("_")
-    return cleaned[:64] or "snti_user"
+def _auth_headers(token: str | None) -> dict[str, str]:
+    if not token:
+        return {}
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _extract_error_detail(resp: httpx.Response) -> str:
+    if resp.headers.get("content-type", "").startswith("application/json"):
+        return str(resp.json().get("detail", resp.text))
+    return resp.text
 
 
 # ── API Client Helpers ───────────────────────────────────────────
-def api_create_session(user_id: str) -> str | None:
+def api_login(username: str, password: str) -> dict:
+    resp = httpx.post(
+        f"{API_BASE_URL}/auth/login",
+        json={"username": username, "password": password},
+        timeout=15.0,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(_extract_error_detail(resp))
+    return resp.json()
+
+
+def api_register(username: str, password: str) -> dict:
+    resp = httpx.post(
+        f"{API_BASE_URL}/auth/register",
+        json={"username": username, "password": password},
+        timeout=15.0,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(_extract_error_detail(resp))
+    return resp.json()
+
+
+def api_create_session(token: str | None) -> str | None:
+    if not token:
+        return None
     try:
         resp = httpx.post(
             f"{API_BASE_URL}/sessions",
-            json={"user_id": user_id},
+            headers=_auth_headers(token),
             timeout=15.0,
         )
         resp.raise_for_status()
@@ -36,52 +67,49 @@ def api_create_session(user_id: str) -> str | None:
         return None
 
 
-def api_upload_document(filename: str, data: bytes, user_id: str) -> dict:
+def api_upload_document(filename: str, data: bytes, token: str) -> dict:
     resp = httpx.post(
         f"{API_BASE_URL}/upload",
-        data={"user_id": user_id},
+        headers=_auth_headers(token),
         files={"file": (filename, data)},
         timeout=300.0,
     )
     if resp.status_code >= 400:
-        detail = resp.json().get("detail", resp.text) if resp.headers.get("content-type", "").startswith("application/json") else resp.text
-        raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+        raise RuntimeError(f"HTTP {resp.status_code}: {_extract_error_detail(resp)}")
     return resp.json()
 
 
-def api_list_documents(user_id: str) -> dict:
+def api_list_documents(token: str) -> dict:
     resp = httpx.get(
         f"{API_BASE_URL}/documents",
-        params={"user_id": user_id},
+        headers=_auth_headers(token),
         timeout=30.0,
     )
     if resp.status_code >= 400:
-        detail = resp.json().get("detail", resp.text) if resp.headers.get("content-type", "").startswith("application/json") else resp.text
-        raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+        raise RuntimeError(f"HTTP {resp.status_code}: {_extract_error_detail(resp)}")
     return resp.json()
 
 
-def api_delete_document(doc_id: str, user_id: str) -> dict:
+def api_delete_document(doc_id: str, token: str) -> dict:
     resp = httpx.delete(
         f"{API_BASE_URL}/documents/{doc_id}",
-        params={"user_id": user_id},
+        headers=_auth_headers(token),
         timeout=30.0,
     )
     if resp.status_code >= 400:
-        detail = resp.json().get("detail", resp.text) if resp.headers.get("content-type", "").startswith("application/json") else resp.text
-        return {"deleted": False, "error": detail}
+        return {"deleted": False, "error": _extract_error_detail(resp)}
     return resp.json()
 
 
-def api_chat(question: str, session_id: str | None, user_id: str) -> dict:
+def api_chat(question: str, session_id: str | None, token: str) -> dict:
     resp = httpx.post(
         f"{API_BASE_URL}/chat",
-        json={"question": question, "session_id": session_id, "user_id": user_id},
+        headers=_auth_headers(token),
+        json={"question": question, "session_id": session_id},
         timeout=120.0,
     )
     if resp.status_code >= 400:
-        detail = resp.json().get("detail", resp.text) if resp.headers.get("content-type", "").startswith("application/json") else resp.text
-        raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+        raise RuntimeError(f"HTTP {resp.status_code}: {_extract_error_detail(resp)}")
     return resp.json()
 
 
@@ -148,22 +176,26 @@ def _stream_words(text: str, delay: float = 0.035):
         time.sleep(delay)
 
 
-# ── Session state initialization ─────────────────────────────────
-if "user_id" not in st.session_state:
-    st.session_state.user_id = "snti_user"
-
-if "session_id" not in st.session_state:
-    st.session_state.session_id = api_create_session(st.session_state.user_id)
-
-if "messages" not in st.session_state:
-    # Each message: {"role": "user"|"assistant", "badge_html": str, "content": str}
+def _reset_user_state():
+    st.session_state.auth_token = None
+    st.session_state.username = None
+    st.session_state.session_id = None
     st.session_state.messages = []
-
-if "ingested" not in st.session_state:
     st.session_state.ingested = []
-
-if "kb_documents" not in st.session_state:
     st.session_state.kb_documents = []
+
+
+# ── Session state initialization ─────────────────────────────────
+for key, default in [
+    ("auth_token", None),
+    ("username", None),
+    ("session_id", None),
+    ("messages", []),
+    ("ingested", []),
+    ("kb_documents", []),
+]:
+    if key not in st.session_state:
+        st.session_state[key] = default
 
 
 # ════════════════════════════════════════════════════════════════
@@ -174,144 +206,160 @@ with st.sidebar:
     st.caption("Multimodal Agentic RAG · Mixture of Experts")
     st.divider()
 
-    # ── User / Workspace isolation ──────────────────────────────
-    st.subheader("👤 Workspace / User")
-    entered_user = st.text_input(
-        "User ID",
-        value=st.session_state.user_id,
-        help="Documents and chat history are isolated per User ID.",
-        label_visibility="collapsed",
-    )
-    normalized_user = sanitize_user_id(entered_user)
-    if normalized_user != st.session_state.user_id:
-        st.session_state.user_id = normalized_user
-        st.session_state.messages = []
-        st.session_state.ingested = []
-        st.session_state.kb_documents = []
-        st.session_state.session_id = api_create_session(normalized_user)
-        st.rerun()
-
-    st.divider()
-
-    # ── Upload & ingest ─────────────────────────────────────────
-    st.subheader("📁 Upload Documents")
-    st.caption(f"PDF, PPTX, or DOCX (max {MAX_UPLOAD_MB:.0f} MB per file)")
-    uploaded_files = st.file_uploader(
-        "PDF, PPTX, or DOCX",
-        type=["pdf", "pptx", "docx"],
-        accept_multiple_files=True,
-        label_visibility="collapsed",
-    )
-
-    if uploaded_files:
-        if st.button("⚙️ Ingest Documents", use_container_width=True, type="primary"):
-            progress = st.progress(0, text="Starting…")
-            any_ingested = False
-            for idx, uf in enumerate(uploaded_files):
-                progress.progress(idx / len(uploaded_files), text=f"Processing {uf.name}…")
-                if uf.size > MAX_UPLOAD_BYTES:
-                    st.error(
-                        f"✗ {uf.name}: file size ({uf.size / (1024 * 1024):.1f} MB) "
-                        f"exceeds {MAX_UPLOAD_MB:.0f} MB limit."
-                    )
-                    continue
-
-                try:
-                    report = api_upload_document(
-                        uf.name,
-                        uf.read(),
-                        user_id=st.session_state.user_id,
-                    )
-                    status = (report or {}).get("status", "failed")
-                    if status == "success":
-                        if uf.name not in st.session_state.ingested:
-                            st.session_state.ingested.append(uf.name)
-                        if uf.name not in st.session_state.kb_documents:
-                            st.session_state.kb_documents.append(uf.name)
-                        any_ingested = True
-                        st.success(
-                            f"✓ {uf.name} ({report['text_chunks']} text, "
-                            f"{report['images_described']} images)"
-                        )
-                    elif status == "partial":
-                        if uf.name not in st.session_state.ingested:
-                            st.session_state.ingested.append(uf.name)
-                        if uf.name not in st.session_state.kb_documents:
-                            st.session_state.kb_documents.append(uf.name)
-                        any_ingested = True
-                        st.warning(
-                            f"⚠️ {uf.name} partially ingested "
-                            f"({report['vectors_upserted']} vectors saved; "
-                            f"{report['text_failed']} text failed, "
-                            f"{report['images_failed']} images failed)"
-                        )
-                    else:
-                        errs = "; ".join((report or {}).get("errors") or ["Unknown error"])
-                        st.error(f"✗ {uf.name} failed: {errs}")
-                except Exception as e:
-                    st.error(f"✗ {uf.name}: {e}")
-            progress.progress(1.0, text="Done!")
-
-            if any_ingested:
-                st.session_state.messages = []
-                st.session_state.session_id = api_create_session(st.session_state.user_id)
-                st.toast("📄 Document(s) ingested — conversation reset.", icon="✅")
-                st.rerun()
-
-    st.divider()
-
-    # ── Knowledge base ──────────────────────────────────────────
-    st.subheader("📋 Knowledge Base")
-    if st.button("Refresh document list", use_container_width=True):
-        with st.spinner("Fetching…"):
+    # ── Authentication ──────────────────────────────────────────
+    if not st.session_state.auth_token:
+        st.subheader("🔐 Account Login")
+        auth_mode = st.radio("Mode", ["Sign In", "Create Account"], horizontal=True, label_visibility="collapsed")
+        uname = st.text_input("Username", placeholder="e.g. alice")
+        pwd = st.text_input("Password", type="password", placeholder="Min 4 characters")
+        if st.button(auth_mode, use_container_width=True, type="primary"):
             try:
-                result = api_list_documents(st.session_state.user_id)
-                st.session_state.kb_documents = result.get("documents", [])
-            except Exception as e:
-                st.error(f"Failed to list documents: {e}")
-
-    if st.session_state.kb_documents:
-        st.caption(f"{len(st.session_state.kb_documents)} document(s) in `{st.session_state.user_id}`:")
-        for doc in list(st.session_state.kb_documents):
-            col_name, col_del = st.columns([4, 1])
-            col_name.markdown(f"• `{doc}`")
-            if col_del.button("🗑️", key=f"del_{doc}", help=f"Delete {doc}"):
-                res = api_delete_document(doc, user_id=st.session_state.user_id)
-                if res.get("deleted"):
-                    st.session_state.kb_documents = [
-                        d for d in st.session_state.kb_documents if d != doc
-                    ]
-                    st.session_state.ingested = [
-                        d for d in st.session_state.ingested if d != doc
-                    ]
-                    st.toast(f"Deleted {doc}", icon="🗑️")
-                    st.rerun()
+                if auth_mode == "Sign In":
+                    res = api_login(uname, pwd)
                 else:
-                    st.error(f"Delete failed: {res.get('error', 'Unknown error')}")
+                    res = api_register(uname, pwd)
+                st.session_state.auth_token = res["access_token"]
+                st.session_state.username = res["username"]
+                st.session_state.session_id = api_create_session(res["access_token"])
+                st.session_state.messages = []
+                st.session_state.ingested = []
+                st.session_state.kb_documents = []
+                st.rerun()
+            except Exception as e:
+                st.error(f"Authentication failed: {e}")
     else:
-        st.info("No documents loaded. Click Refresh or ingest a file.")
+        st.subheader(f"👤 {st.session_state.username}")
+        if st.button("🚪 Logout", use_container_width=True):
+            _reset_user_state()
+            st.rerun()
 
-    if st.session_state.ingested:
-        st.caption("Ingested this session:")
-        for name in st.session_state.ingested:
-            st.markdown(f"• `{name}`")
+        st.divider()
 
-    st.divider()
+        # ── Upload & ingest ─────────────────────────────────────
+        st.subheader("📁 Upload Documents")
+        st.caption(f"PDF, PPTX, or DOCX (max {MAX_UPLOAD_MB:.0f} MB per file)")
+        uploaded_files = st.file_uploader(
+            "PDF, PPTX, or DOCX",
+            type=["pdf", "pptx", "docx"],
+            accept_multiple_files=True,
+            label_visibility="collapsed",
+        )
 
-    # ── Controls ────────────────────────────────────────────────
-    st.subheader("⚙️ Controls")
-    if st.button("🗑️ Clear Conversation", use_container_width=True):
-        st.session_state.messages = []
-        st.session_state.session_id = api_create_session(st.session_state.user_id)
-        st.rerun()
+        if uploaded_files:
+            if st.button("⚙️ Ingest Documents", use_container_width=True, type="primary"):
+                progress = st.progress(0, text="Starting…")
+                any_ingested = False
+                for idx, uf in enumerate(uploaded_files):
+                    progress.progress(idx / len(uploaded_files), text=f"Processing {uf.name}…")
+                    if uf.size > MAX_UPLOAD_BYTES:
+                        st.error(
+                            f"✗ {uf.name}: file size ({uf.size / (1024 * 1024):.1f} MB) "
+                            f"exceeds {MAX_UPLOAD_MB:.0f} MB limit."
+                        )
+                        continue
 
-    st.divider()
-    st.subheader("Expert legend")
-    st.markdown(
-        "🔵 **Text Expert** — prose & written content  \n"
-        "🟢 **Visual Expert** — diagrams & figures  \n"
-        "🟡 **Synthesis Expert** — cross-document analysis"
-    )
+                    try:
+                        report = api_upload_document(
+                            uf.name,
+                            uf.read(),
+                            token=st.session_state.auth_token,
+                        )
+                        status = (report or {}).get("status", "failed")
+                        if status == "success":
+                            if uf.name not in st.session_state.ingested:
+                                st.session_state.ingested.append(uf.name)
+                            if uf.name not in st.session_state.kb_documents:
+                                st.session_state.kb_documents.append(uf.name)
+                            any_ingested = True
+                            st.success(
+                                f"✓ {uf.name} ({report['text_chunks']} text, "
+                                f"{report['images_described']} images)"
+                            )
+                        elif status == "partial":
+                            if uf.name not in st.session_state.ingested:
+                                st.session_state.ingested.append(uf.name)
+                            if uf.name not in st.session_state.kb_documents:
+                                st.session_state.kb_documents.append(uf.name)
+                            any_ingested = True
+                            st.warning(
+                                f"⚠️ {uf.name} partially ingested "
+                                f"({report['vectors_upserted']} vectors saved; "
+                                f"{report['text_failed']} text failed, "
+                                f"{report['images_failed']} images failed)"
+                            )
+                        else:
+                            errs = "; ".join((report or {}).get("errors") or ["Unknown error"])
+                            st.error(f"✗ {uf.name} failed: {errs}")
+                    except Exception as e:
+                        if "HTTP 401" in str(e):
+                            _reset_user_state()
+                            st.rerun()
+                        st.error(f"✗ {uf.name}: {e}")
+                progress.progress(1.0, text="Done!")
+
+                if any_ingested:
+                    st.session_state.messages = []
+                    st.session_state.session_id = api_create_session(st.session_state.auth_token)
+                    st.toast("📄 Document(s) ingested — conversation reset.", icon="✅")
+                    st.rerun()
+
+        st.divider()
+
+        # ── Knowledge base ──────────────────────────────────────
+        st.subheader("📋 Knowledge Base")
+        if st.button("Refresh document list", use_container_width=True):
+            with st.spinner("Fetching…"):
+                try:
+                    result = api_list_documents(st.session_state.auth_token)
+                    st.session_state.kb_documents = result.get("documents", [])
+                except Exception as e:
+                    if "HTTP 401" in str(e):
+                        _reset_user_state()
+                        st.rerun()
+                    st.error(f"Failed to list documents: {e}")
+
+        if st.session_state.kb_documents:
+            st.caption(f"{len(st.session_state.kb_documents)} document(s) for `{st.session_state.username}`:")
+            for doc in list(st.session_state.kb_documents):
+                col_name, col_del = st.columns([4, 1])
+                col_name.markdown(f"• `{doc}`")
+                if col_del.button("🗑️", key=f"del_{doc}", help=f"Delete {doc}"):
+                    res = api_delete_document(doc, token=st.session_state.auth_token)
+                    if res.get("deleted"):
+                        st.session_state.kb_documents = [
+                            d for d in st.session_state.kb_documents if d != doc
+                        ]
+                        st.session_state.ingested = [
+                            d for d in st.session_state.ingested if d != doc
+                        ]
+                        st.toast(f"Deleted {doc}", icon="🗑️")
+                        st.rerun()
+                    else:
+                        st.error(f"Delete failed: {res.get('error', 'Unknown error')}")
+        else:
+            st.info("No documents loaded. Click Refresh or ingest a file.")
+
+        if st.session_state.ingested:
+            st.caption("Ingested this session:")
+            for name in st.session_state.ingested:
+                st.markdown(f"• `{name}`")
+
+        st.divider()
+
+        # ── Controls ────────────────────────────────────────────
+        st.subheader("⚙️ Controls")
+        if st.button("🗑️ Clear Conversation", use_container_width=True):
+            st.session_state.messages = []
+            st.session_state.session_id = api_create_session(st.session_state.auth_token)
+            st.rerun()
+
+        st.divider()
+        st.subheader("Expert legend")
+        st.markdown(
+            "🔵 **Text Expert** — prose & written content  \n"
+            "🟢 **Visual Expert** — diagrams & figures  \n"
+            "🟡 **Synthesis Expert** — cross-document analysis"
+        )
 
 
 # ════════════════════════════════════════════════════════════════
@@ -322,6 +370,10 @@ st.caption(
     "The router classifies your query and delegates to the right expert. "
     "Follow-up questions are automatically given context from previous answers."
 )
+
+if not st.session_state.auth_token:
+    st.info("👈 Please **Sign In** or **Create Account** in the sidebar to upload and query your private documents.")
+    st.stop()
 
 # ── Render history ───────────────────────────────────────────────
 for msg in st.session_state.messages:
@@ -343,7 +395,7 @@ if prompt := st.chat_input("Ask anything about your uploaded documents…"):
                 res = api_chat(
                     prompt,
                     st.session_state.session_id,
-                    user_id=st.session_state.user_id,
+                    token=st.session_state.auth_token,
                 )
                 st.session_state.session_id = res.get("session_id") or st.session_state.session_id
                 raw_answer = res.get("answer", "")
@@ -352,7 +404,10 @@ if prompt := st.chat_input("Ask anything about your uploaded documents…"):
             except Exception as e:
                 err = str(e)
                 badge_html, answer_body = "", ""
-                if "Daily Gemini API quota is exhausted" in err or "HTTP 429" in err:
+                if "HTTP 401" in err:
+                    _reset_user_state()
+                    st.rerun()
+                elif "Daily Gemini API quota is exhausted" in err or "HTTP 429" in err:
                     error_display = (
                         "🚫 **Daily AI quota exhausted.** "
                         "Requests were stopped immediately to avoid wasted retries — please try again tomorrow or check your API quota."
