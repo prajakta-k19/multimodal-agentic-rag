@@ -203,7 +203,12 @@ if prompt := st.chat_input("Ask anything about your uploaded documents…"):
             except Exception as e:
                 err = str(e)
                 badge_html, answer_body = "", ""
-                if any(x in err for x in ["503", "UNAVAILABLE", "high demand",
+                if "Daily Gemini API quota is exhausted" in err or "QuotaExhaustedError" in type(e).__name__:
+                    error_display = (
+                        "🚫 **Daily AI quota exhausted.** "
+                        "Requests were stopped immediately to avoid wasted retries — please try again tomorrow or check your API quota."
+                    )
+                elif any(x in err for x in ["503", "UNAVAILABLE", "high demand",
                                            "temporarily unavailable", "429",
                                            "RESOURCE_EXHAUSTED", "quota"]):
                     error_display = (
