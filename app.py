@@ -113,6 +113,7 @@ with st.sidebar:
     if uploaded_files:
         if st.button("⚙️ Ingest Documents", use_container_width=True, type="primary"):
             progress = st.progress(0, text="Starting…")
+            any_ingested = False
             for idx, uf in enumerate(uploaded_files):
                 ext = uf.name.rsplit(".", 1)[-1]
                 progress.progress(idx / len(uploaded_files), text=f"Processing {uf.name}…")
@@ -120,21 +121,42 @@ with st.sidebar:
                     tmp.write(uf.read())
                     tmp_path = tmp.name
                 try:
-                    ingest_document(tmp_path, doc_name=uf.name)
-                    st.session_state.ingested.append(uf.name)
-                    st.success(f"✓ {uf.name}")
+                    report = ingest_document(tmp_path, doc_name=uf.name)
+                    status = (report or {}).get("status", "failed")
+                    if status == "success":
+                        if uf.name not in st.session_state.ingested:
+                            st.session_state.ingested.append(uf.name)
+                        any_ingested = True
+                        st.success(
+                            f"✓ {uf.name} ({report['text_chunks']} text, "
+                            f"{report['images_described']} images)"
+                        )
+                    elif status == "partial":
+                        if uf.name not in st.session_state.ingested:
+                            st.session_state.ingested.append(uf.name)
+                        any_ingested = True
+                        st.warning(
+                            f"⚠️ {uf.name} partially ingested "
+                            f"({report['vectors_upserted']} vectors saved; "
+                            f"{report['text_failed']} text failed, "
+                            f"{report['images_failed']} images failed)"
+                        )
+                    else:
+                        errs = "; ".join((report or {}).get("errors") or ["Unknown error"])
+                        st.error(f"✗ {uf.name} failed: {errs}")
                 except Exception as e:
                     st.error(f"✗ {uf.name}: {e}")
                 finally:
                     os.unlink(tmp_path)
             progress.progress(1.0, text="Done!")
 
-            # Clear conversation so old answers don't bleed into
-            # questions about the newly ingested document
-            st.session_state.messages = []
-            st.session_state.session_id = create_session()
-            st.toast("📄 New document ingested — conversation reset.", icon="✅")
-            st.rerun()
+            if any_ingested:
+                # Clear conversation so old answers don't bleed into
+                # questions about the newly ingested document
+                st.session_state.messages = []
+                st.session_state.session_id = create_session()
+                st.toast("📄 Document(s) ingested — conversation reset.", icon="✅")
+                st.rerun()
 
     st.divider()
 

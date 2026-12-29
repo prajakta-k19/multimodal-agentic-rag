@@ -263,28 +263,84 @@ def describe_image(image_bytes, ext="png"):
         return None
 
 
+def make_vector_id(doc_id: str, kind: str, page: int, seq: int, content_hash: str) -> str:
+    """Generate a deterministic, ASCII-safe Pinecone vector ID."""
+    ascii_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", doc_id.encode("ascii", "ignore").decode("ascii")).strip("_")
+    ascii_slug = (ascii_slug[:40] or "doc")
+    doc_hash = hashlib.sha256(doc_id.encode("utf-8")).hexdigest()[:8]
+    return f"{ascii_slug}_{doc_hash}_{kind}_p{page}_{seq}_{content_hash[:16]}"
+
+
+def _format_table_rows(rows: list[list[str]]) -> str:
+    """Format extracted table rows as readable Markdown lines."""
+    cleaned_rows = []
+    for row in rows:
+        cells = [re.sub(r"\s+", " ", (c or "").strip()) for c in row]
+        if any(cells):
+            cleaned_rows.append("| " + " | ".join(cells) + " |")
+    return "\n".join(cleaned_rows)
+
+
 def extract_text_from_pdf(pdf_path):
     doc, texts = fitz.open(pdf_path), []
     for page_num, page in enumerate(doc):
+        parts = []
         text = page.get_text()
         if text.strip():
-            texts.append({"page": page_num + 1, "text": text.strip()})
+            parts.append(text.strip())
+
+        try:
+            tables = page.find_tables()
+            for t_idx, table in enumerate(tables.tables if tables else [], 1):
+                md_table = _format_table_rows(table.extract())
+                if md_table:
+                    parts.append(f"[Table {t_idx}]\n{md_table}")
+        except Exception:
+            pass
+
+        combined = "\n\n".join(parts).strip()
+        if combined:
+            texts.append({"page": page_num + 1, "text": combined})
     return texts
 
 
 def extract_images_from_pdf(pdf_path):
     doc, images = fitz.open(pdf_path), []
     for page_num in range(len(doc)):
-        for img in doc[page_num].get_images():
+        page = doc[page_num]
+        page_images = []
+        for img in page.get_images():
             base = doc.extract_image(img[0])
             if is_valid_content_image(base["image"]):
-                images.append({"page": page_num + 1, "data": base["image"], "ext": base["ext"]})
+                page_images.append({"page": page_num + 1, "data": base["image"], "ext": base["ext"]})
+
+        # If page has drawn vector diagrams (many vector paths) and no raster images,
+        # render the page so Gemini Vision can read the drawn diagram.
+        if not page_images:
+            try:
+                drawings = page.get_drawings()
+                if len(drawings) >= 10:
+                    pix = page.get_pixmap(dpi=150)
+                    png_bytes = pix.tobytes("png")
+                    if is_valid_content_image(png_bytes):
+                        page_images.append({"page": page_num + 1, "data": png_bytes, "ext": "png"})
+            except Exception:
+                pass
+
+        images.extend(page_images)
     return images
 
 
 def extract_from_docx(docx_path):
     doc = Document(docx_path)
-    full_text = "\n".join(p.text.strip() for p in doc.paragraphs if p.text.strip())
+    parts = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+    for t_idx, table in enumerate(doc.tables, 1):
+        rows = [[cell.text for cell in row.cells] for row in table.rows]
+        md_table = _format_table_rows(rows)
+        if md_table:
+            parts.append(f"[Table {t_idx}]\n{md_table}")
+
+    full_text = "\n\n".join(parts).strip()
     texts = [{"page": 1, "text": full_text}] if full_text else []
     images = []
     with zipfile.ZipFile(docx_path) as z:
@@ -297,86 +353,170 @@ def extract_from_docx(docx_path):
     return texts, images
 
 
+def _extract_pptx_shape(shape, slide_num: int, text_parts: list[str], images: list[dict]) -> None:
+    """Recursively extract text, tables, grouped/drawn diagrams, and images from a PPTX shape."""
+    if getattr(shape, "has_table", False):
+        rows = [[cell.text for cell in row.cells] for row in shape.table.rows]
+        md_table = _format_table_rows(rows)
+        if md_table:
+            text_parts.append(f"[Table]\n{md_table}")
+
+    if hasattr(shape, "shapes"):
+        # Grouped shapes (often drawn diagrams / flowcharts)
+        group_texts = []
+        for child in shape.shapes:
+            child_parts: list[str] = []
+            _extract_pptx_shape(child, slide_num, child_parts, images)
+            group_texts.extend(child_parts)
+        if group_texts:
+            text_parts.append("[Diagram Group]\n" + " -> ".join(group_texts))
+        return
+
+    if hasattr(shape, "text") and shape.text.strip():
+        text_parts.append(shape.text.strip())
+
+    try:
+        if hasattr(shape, "image"):
+            data = shape.image.blob
+            if is_valid_content_image(data):
+                images.append({"page": slide_num, "data": data, "ext": "png"})
+    except Exception:
+        pass
+
+
 def extract_from_pptx(pptx_path):
     prs, texts, images = Presentation(pptx_path), [], []
-    for slide_num, slide in enumerate(prs.slides):
-        slide_text = ""
+    for slide_num, slide in enumerate(prs.slides, 1):
+        slide_parts: list[str] = []
         for shape in slide.shapes:
-            if hasattr(shape, "text") and shape.text.strip():
-                slide_text += shape.text + "\n"
-            try:
-                if hasattr(shape, "image"):
-                    data = shape.image.blob
-                    if is_valid_content_image(data):
-                        images.append({"page": slide_num + 1, "data": data, "ext": "png"})
-            except Exception:
-                continue
-        if slide_text.strip():
-            texts.append({"page": slide_num + 1, "text": slide_text.strip()})
+            _extract_pptx_shape(shape, slide_num, slide_parts, images)
+        slide_text = "\n".join(slide_parts).strip()
+        if slide_text:
+            texts.append({"page": slide_num, "text": slide_text})
     return texts, images
 
 
-def ingest_document(file_path, doc_name=None):
-    ext = file_path.lower().rsplit(".", 1)[-1]
-    if ext == "pdf":
-        texts = extract_text_from_pdf(file_path)
-        images = extract_images_from_pdf(file_path)
-    elif ext == "pptx":
-        texts, images = extract_from_pptx(file_path)
-    elif ext == "docx":
-        texts, images = extract_from_docx(file_path)
-    else:
-        print(f"Unsupported format: {ext}")
-        return
+def _delete_existing_source_vectors(idx, doc_id: str) -> None:
+    """Best-effort removal of stale vectors for doc_id before re-upsert."""
+    try:
+        idx.delete(filter={"source": {"$eq": doc_id}})
+    except Exception:
+        pass
 
-    doc_id, batch = (doc_name or os.path.basename(file_path)), []
+
+def ingest_document(file_path, doc_name=None) -> dict:
+    doc_id = doc_name or os.path.basename(file_path)
+    report = {
+        "source": doc_id,
+        "status": "failed",
+        "text_chunks": 0,
+        "text_failed": 0,
+        "images_described": 0,
+        "images_skipped": 0,
+        "images_failed": 0,
+        "vectors_upserted": 0,
+        "errors": [],
+    }
+
+    ext = file_path.lower().rsplit(".", 1)[-1]
+    try:
+        if ext == "pdf":
+            texts = extract_text_from_pdf(file_path)
+            images = extract_images_from_pdf(file_path)
+        elif ext == "pptx":
+            texts, images = extract_from_pptx(file_path)
+        elif ext == "docx":
+            texts, images = extract_from_docx(file_path)
+        else:
+            msg = f"Unsupported format: {ext}"
+            report["errors"].append(msg)
+            print(msg)
+            return report
+    except Exception as e:
+        msg = f"Failed to parse {doc_id}: {e}"
+        report["errors"].append(msg)
+        print(f"✗ {msg}")
+        return report
+
+    batch = []
 
     for item in texts:
-        for chunk in chunk_text(item["text"]):
+        for seq, chunk in enumerate(chunk_text(item["text"])):
             emb = get_embedding(chunk)
             if emb:
+                chunk_hash = hashlib.sha256(chunk.encode("utf-8")).hexdigest()
                 batch.append({
-                    "id": f"{doc_id}_text_p{item['page']}_{abs(hash(chunk)) % 100000}",
+                    "id": make_vector_id(doc_id, "text", item["page"], seq, chunk_hash),
                     "values": emb,
                     "metadata": {
                         "source": doc_id,
                         "page": item["page"],
                         "type": "text",
-                        "content": chunk[:1000],
+                        "content": chunk,
                     },
                 })
+                report["text_chunks"] += 1
+            else:
+                report["text_failed"] += 1
+                report["errors"].append(f"Text embedding failed (page {item['page']}, chunk {seq})")
 
     seen_hashes: set[str] = set()
-    for img in images:
+    for seq, img in enumerate(images):
         if not is_valid_content_image(img["data"]):
+            report["images_skipped"] += 1
             continue
         img_hash = _image_hash(img["data"])
         if img_hash in seen_hashes:
+            report["images_skipped"] += 1
             continue
         seen_hashes.add(img_hash)
 
         desc = describe_image(img["data"], img["ext"])
-        if desc:
-            emb = get_embedding(desc)
-            if emb:
-                batch.append({
-                    "id": f"{doc_id}_img_p{img['page']}_{abs(hash(desc)) % 100000}",
-                    "values": emb,
-                    "metadata": {
-                        "source": doc_id,
-                        "page": img["page"],
-                        "type": "image",
-                        "content": desc[:1000],
-                    },
-                })
+        if not desc:
+            report["images_failed"] += 1
+            report["errors"].append(f"Image description failed (page {img['page']}, image {seq})")
+            continue
+
+        emb = get_embedding(desc)
+        if emb:
+            batch.append({
+                "id": make_vector_id(doc_id, "img", img["page"], seq, img_hash),
+                "values": emb,
+                "metadata": {
+                    "source": doc_id,
+                    "page": img["page"],
+                    "type": "image",
+                    "content": desc,
+                },
+            })
+            report["images_described"] += 1
+        else:
+            report["images_failed"] += 1
+            report["errors"].append(f"Image embedding failed (page {img['page']}, image {seq})")
 
     if batch:
-        idx = _get_index()
-        for i in range(0, len(batch), 100):
-            idx.upsert(vectors=batch[i : i + 100])
-        print(f"✓ {len(batch)} vectors ingested from: {doc_id}")
+        try:
+            idx = _get_index()
+            _delete_existing_source_vectors(idx, doc_id)
+            for i in range(0, len(batch), 100):
+                idx.upsert(vectors=batch[i : i + 100])
+            report["vectors_upserted"] = len(batch)
+        except Exception as e:
+            report["errors"].append(f"Pinecone upsert failed: {e}")
+            report["status"] = "failed"
+            print(f"✗ Upsert failed for {doc_id}: {e}")
+            return report
+
+        has_failures = report["text_failed"] > 0 or report["images_failed"] > 0 or len(report["errors"]) > 0
+        report["status"] = "partial" if has_failures else "success"
+        print(f"✓ {len(batch)} vectors ingested from: {doc_id} (status={report['status']})")
     else:
+        report["status"] = "failed"
+        if not report["errors"]:
+            report["errors"].append("No text or image content could be extracted.")
         print(f"⚠ No vectors from: {doc_id}")
+
+    return report
 
 
 def batch_ingest(folder_path):
@@ -386,16 +526,18 @@ def batch_ingest(folder_path):
         if f.rsplit(".", 1)[-1].lower() in {"pdf", "pptx", "docx"}
     ]
     print(f"Found {len(files)} document(s)")
+    reports = []
     for i, fp in enumerate(files):
         print(f"\n[{i+1}/{len(files)}] {fp}")
         try:
-            ingest_document(fp)
+            reports.append(ingest_document(fp))
         except QuotaExhaustedError as e:
             print(f"✗ Stopping batch ingestion — {e}")
             break
         except Exception as e:
             print(f"✗ Failed: {fp} — {e}")
     print("\nDone.")
+    return reports
 
 
 # ════════════════════════════════════════════════════════════════
