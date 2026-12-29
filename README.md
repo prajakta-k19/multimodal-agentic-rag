@@ -1,9 +1,10 @@
 ![Multimodal RAG](https://img.shields.io/badge/Multimodal-RAG-blue)
-![Gemini](https://img.shields.io/badge/Gemini-2.5%20Flash-orange)
+![Gemini](https://img.shields.io/badge/Gemini-3.5%20Flash--Lite-orange)
 ![Google ADK](https://img.shields.io/badge/Google%20ADK-MoE%20Agents-purple)
 ![Pinecone](https://img.shields.io/badge/Pinecone-Vector%20DB-green)
-![Streamlit](https://img.shields.io/badge/Streamlit-Deployed-red)
-![Python](https://img.shields.io/badge/Python-3.10+-yellow)
+![FastAPI](https://img.shields.io/badge/FastAPI-Backend-teal)
+![Streamlit](https://img.shields.io/badge/Streamlit-Frontend-red)
+![Python](https://img.shields.io/badge/Python-3.12-yellow)
 
 # Multimodal Agentic RAG — Mixture of Experts
 ### Enterprise Document Intelligence | Tata Steel SNTI Internship
@@ -15,7 +16,9 @@
 
 ## 📌 Overview
 
-A **Multimodal Agentic RAG system** built with a **Mixture of Experts (MoE)** architecture that reads enterprise documents — PDFs, PowerPoint presentations, and Word documents — extracting and understanding both text and embedded visuals (flowcharts, architecture diagrams, schematics). A **Router/Orchestrator Agent** powered by Google ADK classifies each incoming query and delegates it to one of three domain-specialised sub-agents, each performing metadata-filtered retrieval from a Pinecone vector database.
+A **Multimodal Agentic RAG system** built with a **Mixture of Experts (MoE)** architecture that reads enterprise documents — PDFs, PowerPoint presentations, and Word documents — extracting text, tables, embedded images, and drawn diagrams.
+
+A **Google ADK Router Agent** classifies each incoming query (with multi-turn follow-up context), Python executes metadata- and namespace-filtered retrieval from **Pinecone**, and the chosen **Google ADK Specialist Expert** (`text_expert`, `visual_expert`, or `synthesis_expert`) answers directly — using **2 generation calls per question**.
 
 Built as part of the **Enterprise Intelligence Layer** project at **Tata Steel SNTI, Jamshedpur**.
 
@@ -23,15 +26,12 @@ Built as part of the **Enterprise Intelligence Layer** project at **Tata Steel S
 
 ## 🚀 Features
 
-- **Multimodal ingestion** — PDF, PPTX, and DOCX with text and image extraction
-- **Gemini Vision** — auto-generates semantic descriptions for diagrams, flowcharts, and figures
-- **Mixture of Experts (MoE)** — Router agent delegates to specialised sub-agents based on query type
-- **Metadata-filtered retrieval** — each expert searches only its content type (text vs image chunks)
-- **Multi-turn conversation memory** — follow-up questions retain context via ADK `InMemorySessionService`
-- **Typewriter-style responses** — once the agent finishes reasoning, the answer is revealed word-by-word for a smoother reading experience
-- **Expert attribution** — every answer shows which expert (🔵 Text / 🟢 Visual / 🟡 Synthesis) responded
-- **Persistent vector store** — all ingested documents survive app restarts via Pinecone Cloud
-- **Deployed on Streamlit Cloud**
+- **2-call ADK Mixture of Experts** — ADK Router picks the expert and search query, code runs Pinecone retrieval, and the chosen ADK Expert answers directly
+- **Multimodal ingestion** — PDF, PPTX, and DOCX with text, table, grouped/drawn diagram, and image extraction
+- **Smart image filtering & caching** — skips icons/tiny images and duplicate hashes, and caches Gemini Vision descriptions in `rag_cache/`
+- **Reliable ingestion & retries** — full chunk storage, deterministic ASCII vector IDs, re-upload deduplication, honest `success`/`partial`/`failed` reporting, per-call retries, and immediate stop on daily quota exhaustion
+- **Multi-user isolation & safety** — per-user Pinecone namespaces, document deletion, configurable upload size limits, empty-reply fallbacks, and HTML escaping
+- **Decoupled architecture** — FastAPI backend (`api.py`) + Streamlit frontend (`app.py`) + Docker Compose support
 
 ---
 
@@ -39,119 +39,103 @@ Built as part of the **Enterprise Intelligence Layer** project at **Tata Steel S
 
 | Tool | Purpose |
 |------|---------|
-| Google Gemini 2.5 Flash | Generation model for all agents |
-| Gemini Vision | Image and diagram understanding |
+| Google Gemini (`gemini-3.5-flash-lite`, configurable in `.env`) | Generation model for ADK router, experts, and vision |
 | `gemini-embedding-001` | Text embeddings — 768 dimensions |
-| Google ADK | Agent framework — Router + 3 expert sub-agents |
-| Pinecone | Cloud vector database with metadata filtering |
-| PyMuPDF | PDF text and image extraction |
-| python-pptx | PowerPoint text and image extraction |
-| python-docx | Word document text and image extraction |
-| Streamlit | Chat UI and cloud deployment |
+| Google ADK | Agent framework — Router + 3 expert sub-agents + sessions |
+| Pinecone | Cloud vector database with metadata filtering & user namespaces |
+| PyMuPDF / python-pptx / python-docx | PDF, PowerPoint, and Word text, table, diagram, and image extraction |
+| FastAPI & Uvicorn | REST API backend (`api.py`) |
+| Streamlit | Chat UI frontend (`app.py`) |
+| Docker & Docker Compose | Containerized backend + frontend deployment |
 
 ---
 
-## 🏗️ Architecture — Mixture of Experts Pipeline
+## 🏗️ Architecture
 
 ```
-          User Query
-              │
-              ▼
-┌─────────────────────────────┐
-│   Router / Orchestrator     │  ← Google ADK Agent
-│   Classifies query type     │
-└────────────┬────────────────┘
-             │
-     ┌───────┼───────┐
-     ▼       ▼       ▼
- ┌───────┐ ┌──────┐ ┌──────────┐
- │ Text  │ │Visual│ │Synthesis │  ← Specialist Sub-Agents
- │Expert │ │Expert│ │ Expert   │
- └───┬───┘ └──┬───┘ └────┬─────┘
-     │        │           │
-     ▼        ▼           ▼
- text only  image only  all chunks
- (filtered) (filtered)  (top-10)
-     │        │           │
-     └────────┴─────┬─────┘
-                    ▼
-             Pinecone Vector DB
-                    │
-                    ▼
-         Streamed Answer + Source Citations
-```
-
-### Expert Routing Logic
-
-| Query type | Routed to |
-|---|---|
-| Written content — policies, procedures, specs | 🔵 Text Expert |
-| Diagrams, flowcharts, figures, schematics | 🟢 Visual Expert |
-| Cross-document comparison, broad summaries | 🟡 Synthesis Expert |
-| "What documents are available?" | `list_ingested_documents` tool |
-
----
-
-## ⚙️ Ingestion Pipeline
-
-```
-Upload PDF / PPTX / DOCX
-        │
-        ├── Extract text chunks (500 words, 50-word overlap)
-        │
-        └── Extract embedded images
-                │
-                └── Gemini Vision generates semantic description
-                        │
-                        ▼
-             gemini-embedding-001 (768-dim embeddings)
-                        │
-                        ▼
-              Pinecone — stored with metadata:
-              { source, page, type: "text"|"image", content }
+          User Query (Streamlit UI -> POST /chat)
+                         │
+                         ▼
+          ┌─────────────────────────────┐
+          │   ADK Router Agent (Call 1) │  ← Classifies query & resolves follow-ups
+          └──────────────┬──────────────┘
+                         │
+                         ▼
+          ┌─────────────────────────────┐
+          │  Code Search (Pinecone NS)  │  ← 0 LLM calls (text / image / all)
+          └──────────────┬──────────────┘
+                         │
+              ┌──────────┼──────────┐
+              ▼          ▼          ▼
+          ┌───────┐  ┌──────┐  ┌──────────┐
+          │ Text  │  │Visual│  │Synthesis │  ← ADK Expert (Call 2)
+          │Expert │  │Expert│  │ Expert   │
+          └───────┘  └──────┘  └──────────┘
+                         │
+                         ▼
+            Escaped & Streamed Answer + Citations
 ```
 
 ---
 
-## 🔧 Setup & Installation
+## 🔧 Setup & Running Locally
 
-### 1. Clone the repository
+### 1. Clone and install dependencies
 ```bash
 git clone https://github.com/prajakta-k19/multimodal-agentic-rag.git
 cd multimodal-agentic-rag
-```
-
-### 2. Install dependencies
-```bash
 pip install -r requirements.txt
 ```
 
-### 3. Set up environment variables
-
-Create a `.env` file in the project root:
-```
-GOOGLE_API_KEY=your_google_ai_studio_api_key
-PINECONE_API_KEY=your_pinecone_api_key
+### 2. Configure environment variables
+Copy `.env.example` to `.env` and fill in your API keys:
+```bash
+cp .env.example .env
 ```
 
-> Get your Google API key from [aistudio.google.com/apikey](https://aistudio.google.com/apikey)  
-> Get your Pinecone API key from [pinecone.io](https://pinecone.io)  
-> Create a Pinecone index named `multimodal-rag` with **768 dimensions** and **cosine** metric
+> Create a Pinecone index named `multimodal-rag` with **768 dimensions** and **cosine** metric.
 
-### 4. Run the app
+### 3. Run the FastAPI backend & Streamlit frontend
+Terminal 1 (backend):
+```bash
+uvicorn api:app --host 0.0.0.0 --port 8000
+```
+
+Terminal 2 (frontend):
 ```bash
 python -m streamlit run app.py
 ```
 
+### 4. Run with Docker Compose
+```bash
+cp .env.example .env
+# Add your GOOGLE_API_KEY and PINECONE_API_KEY to .env
+docker compose up --build
+```
+- Backend API: `http://localhost:8000/health`
+- Frontend UI: `http://localhost:8501`
+
 ---
 
-## 💬 Usage
+## 🔌 API Endpoints (`api.py`)
 
-1. **Upload documents** — use the sidebar to upload one or more PDF, PPTX, or DOCX files
-2. **Ingest** — click *Ingest Documents*; the pipeline extracts text and images, generates embeddings, and stores them in Pinecone. The chat resets automatically after ingestion.
-3. **Ask questions** — type in the chat box; the Router classifies your query and delegates to the right expert
-4. **Follow-up freely** — the system maintains conversation context so you can ask follow-up questions without repeating yourself
-5. **Check the badge** — each answer shows which expert responded (🔵 Text / 🟢 Visual / 🟡 Synthesis)
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `GET` | `/health` | Health check, active model, and upload limit |
+| `POST` | `/upload` | Upload & ingest PDF/PPTX/DOCX for a `user_id` |
+| `GET` | `/list` or `/documents` | List ingested documents for a `user_id` |
+| `DELETE` | `/delete` or `/documents/{doc_id}` | Delete a document's vectors for a `user_id` |
+| `POST` | `/sessions` | Create a new ADK conversation session |
+| `POST` | `/chat` | Ask a question (with follow-up session support) |
+
+---
+
+## 🧪 Running Tests
+
+All tests use mocked Gemini and Pinecone clients (no API quota required):
+```bash
+python -m pytest -v
+```
 
 ---
 
@@ -159,22 +143,22 @@ python -m streamlit run app.py
 
 ```
 multimodal-agentic-rag/
-├── agent.py          # Ingestion pipeline + MoE agents (ADK)
-├── app.py            # Streamlit chat UI with streaming
-├── requirements.txt
-├── .env              # API keys (not committed)
+├── agent.py              # Ingestion pipeline + ADK MoE router & experts
+├── api.py                # FastAPI backend
+├── app.py                # Streamlit UI (calls only FastAPI)
+├── tests/
+│   └── test_app_and_agent.py
+├── Dockerfile.backend
+├── Dockerfile.frontend
+├── docker-compose.yml
+├── .dockerignore
+├── .env.example
 ├── .gitignore
-├── sample.pdf        # Sample enterprise document
-└── sample.pptx       # Sample presentation
+├── requirements.txt
+├── sample.pdf
+├── sample.pptx
+└── README.md
 ```
-
----
-
-## 🏢 Project Context
-
-Built as part of the **Enterprise Intelligence Layer** project at **Tata Steel SNTI, Jamshedpur** — an agentic RAG system designed to enable intelligent document understanding across cross-domain knowledge bases for senior leadership.
-
-**Internship period:** May 2026 – June 2026
 
 ---
 

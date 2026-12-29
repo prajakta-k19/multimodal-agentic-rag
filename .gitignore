@@ -4,3 +4,4 @@ __pycache__/
 rag_cache/
 ingestion_workspace/
 .streamlit/secrets.toml
+.pytest_cache/
