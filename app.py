@@ -1,26 +1,89 @@
 # ────────────────────────────────────────────────────────────────
 #  app.py  –  Streamlit UI for Multimodal Agentic RAG (MoE)
+#  Calls only the FastAPI backend (api.py).
 #  Run: python -m streamlit run app.py
 # ────────────────────────────────────────────────────────────────
 
 import html
 import os
 import re
-import tempfile
 import time
 
+import httpx
 import streamlit as st
 
-from agent import (
-    MAX_UPLOAD_BYTES,
-    MAX_UPLOAD_MB,
-    create_session,
-    delete_document,
-    ingest_document,
-    list_ingested_documents,
-    query_agent,
-    sanitize_user_id,
-)
+API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000").rstrip("/")
+MAX_UPLOAD_MB = float(os.getenv("MAX_UPLOAD_MB", "25"))
+MAX_UPLOAD_BYTES = int(MAX_UPLOAD_MB * 1024 * 1024)
+
+
+def sanitize_user_id(user_id: str | None) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", (user_id or "").strip()).strip("_")
+    return cleaned[:64] or "snti_user"
+
+
+# ── API Client Helpers ───────────────────────────────────────────
+def api_create_session(user_id: str) -> str | None:
+    try:
+        resp = httpx.post(
+            f"{API_BASE_URL}/sessions",
+            json={"user_id": user_id},
+            timeout=15.0,
+        )
+        resp.raise_for_status()
+        return resp.json().get("session_id")
+    except Exception:
+        return None
+
+
+def api_upload_document(filename: str, data: bytes, user_id: str) -> dict:
+    resp = httpx.post(
+        f"{API_BASE_URL}/upload",
+        data={"user_id": user_id},
+        files={"file": (filename, data)},
+        timeout=300.0,
+    )
+    if resp.status_code >= 400:
+        detail = resp.json().get("detail", resp.text) if resp.headers.get("content-type", "").startswith("application/json") else resp.text
+        raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+    return resp.json()
+
+
+def api_list_documents(user_id: str) -> dict:
+    resp = httpx.get(
+        f"{API_BASE_URL}/documents",
+        params={"user_id": user_id},
+        timeout=30.0,
+    )
+    if resp.status_code >= 400:
+        detail = resp.json().get("detail", resp.text) if resp.headers.get("content-type", "").startswith("application/json") else resp.text
+        raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+    return resp.json()
+
+
+def api_delete_document(doc_id: str, user_id: str) -> dict:
+    resp = httpx.delete(
+        f"{API_BASE_URL}/documents/{doc_id}",
+        params={"user_id": user_id},
+        timeout=30.0,
+    )
+    if resp.status_code >= 400:
+        detail = resp.json().get("detail", resp.text) if resp.headers.get("content-type", "").startswith("application/json") else resp.text
+        return {"deleted": False, "error": detail}
+    return resp.json()
+
+
+def api_chat(question: str, session_id: str | None, user_id: str) -> dict:
+    resp = httpx.post(
+        f"{API_BASE_URL}/chat",
+        json={"question": question, "session_id": session_id, "user_id": user_id},
+        timeout=120.0,
+    )
+    if resp.status_code >= 400:
+        detail = resp.json().get("detail", resp.text) if resp.headers.get("content-type", "").startswith("application/json") else resp.text
+        raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+    return resp.json()
+
 
 # ── Page config ──────────────────────────────────────────────────
 st.set_page_config(
@@ -90,7 +153,7 @@ if "user_id" not in st.session_state:
     st.session_state.user_id = "snti_user"
 
 if "session_id" not in st.session_state:
-    st.session_state.session_id = create_session(user_id=st.session_state.user_id)
+    st.session_state.session_id = api_create_session(st.session_state.user_id)
 
 if "messages" not in st.session_state:
     # Each message: {"role": "user"|"assistant", "badge_html": str, "content": str}
@@ -125,7 +188,7 @@ with st.sidebar:
         st.session_state.messages = []
         st.session_state.ingested = []
         st.session_state.kb_documents = []
-        st.session_state.session_id = create_session(user_id=normalized_user)
+        st.session_state.session_id = api_create_session(normalized_user)
         st.rerun()
 
     st.divider()
@@ -153,14 +216,10 @@ with st.sidebar:
                     )
                     continue
 
-                ext = uf.name.rsplit(".", 1)[-1]
-                with tempfile.NamedTemporaryFile(delete=False, suffix=f".{ext}") as tmp:
-                    tmp.write(uf.read())
-                    tmp_path = tmp.name
                 try:
-                    report = ingest_document(
-                        tmp_path,
-                        doc_name=uf.name,
+                    report = api_upload_document(
+                        uf.name,
+                        uf.read(),
                         user_id=st.session_state.user_id,
                     )
                     status = (report or {}).get("status", "failed")
@@ -191,13 +250,11 @@ with st.sidebar:
                         st.error(f"✗ {uf.name} failed: {errs}")
                 except Exception as e:
                     st.error(f"✗ {uf.name}: {e}")
-                finally:
-                    os.unlink(tmp_path)
             progress.progress(1.0, text="Done!")
 
             if any_ingested:
                 st.session_state.messages = []
-                st.session_state.session_id = create_session(user_id=st.session_state.user_id)
+                st.session_state.session_id = api_create_session(st.session_state.user_id)
                 st.toast("📄 Document(s) ingested — conversation reset.", icon="✅")
                 st.rerun()
 
@@ -207,8 +264,11 @@ with st.sidebar:
     st.subheader("📋 Knowledge Base")
     if st.button("Refresh document list", use_container_width=True):
         with st.spinner("Fetching…"):
-            result = list_ingested_documents(user_id=st.session_state.user_id)
-        st.session_state.kb_documents = result.get("documents", [])
+            try:
+                result = api_list_documents(st.session_state.user_id)
+                st.session_state.kb_documents = result.get("documents", [])
+            except Exception as e:
+                st.error(f"Failed to list documents: {e}")
 
     if st.session_state.kb_documents:
         st.caption(f"{len(st.session_state.kb_documents)} document(s) in `{st.session_state.user_id}`:")
@@ -216,7 +276,7 @@ with st.sidebar:
             col_name, col_del = st.columns([4, 1])
             col_name.markdown(f"• `{doc}`")
             if col_del.button("🗑️", key=f"del_{doc}", help=f"Delete {doc}"):
-                res = delete_document(doc, user_id=st.session_state.user_id)
+                res = api_delete_document(doc, user_id=st.session_state.user_id)
                 if res.get("deleted"):
                     st.session_state.kb_documents = [
                         d for d in st.session_state.kb_documents if d != doc
@@ -242,7 +302,7 @@ with st.sidebar:
     st.subheader("⚙️ Controls")
     if st.button("🗑️ Clear Conversation", use_container_width=True):
         st.session_state.messages = []
-        st.session_state.session_id = create_session(user_id=st.session_state.user_id)
+        st.session_state.session_id = api_create_session(st.session_state.user_id)
         st.rerun()
 
     st.divider()
@@ -280,23 +340,25 @@ if prompt := st.chat_input("Ask anything about your uploaded documents…"):
     with st.chat_message("assistant"):
         with st.spinner("Routing to expert…"):
             try:
-                raw_answer = query_agent(
+                res = api_chat(
                     prompt,
                     st.session_state.session_id,
                     user_id=st.session_state.user_id,
                 )
+                st.session_state.session_id = res.get("session_id") or st.session_state.session_id
+                raw_answer = res.get("answer", "")
                 badge_html, answer_body = _extract_badge(raw_answer)
                 error_display = None
             except Exception as e:
                 err = str(e)
                 badge_html, answer_body = "", ""
-                if "Daily Gemini API quota is exhausted" in err or "QuotaExhaustedError" in type(e).__name__:
+                if "Daily Gemini API quota is exhausted" in err or "HTTP 429" in err:
                     error_display = (
                         "🚫 **Daily AI quota exhausted.** "
                         "Requests were stopped immediately to avoid wasted retries — please try again tomorrow or check your API quota."
                     )
                 elif any(x in err for x in ["503", "UNAVAILABLE", "high demand",
-                                           "temporarily unavailable", "429",
+                                           "temporarily unavailable",
                                            "RESOURCE_EXHAUSTED", "quota"]):
                     error_display = (
                         "⚠️ **The AI model is temporarily overloaded.** "

@@ -10,6 +10,10 @@ pymupdf==2.3           # PDF text + image extraction  (import fitz)
 python-docx==1.2.0     # DOCX parsing
 python-pptx==1.0.2     # PPTX parsing
 
-# ── App / utilities ──────────────────────────────────────────────
+# ── API / App / utilities ────────────────────────────────────────
+fastapi==0.163.2
+uvicorn==0.54.0
+python-multipart==0.0.34
+httpx==0.29.0
 streamlit==1.69.0
 python-dotenv==1.2.5
