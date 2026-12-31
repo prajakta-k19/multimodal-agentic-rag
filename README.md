@@ -6,8 +6,8 @@
 ![Streamlit](https://img.shields.io/badge/Streamlit-Frontend-red)
 ![Python](https://img.shields.io/badge/Python-3.12-yellow)
 
-# Multimodal Agentic RAG — Mixture of Experts
-### Enterprise Document Intelligence | Tata Steel SNTI Internship
+# DocuSteel AI — Multimodal Agentic RAG
+### Multimodal Document Assistant | Built at Tata Steel SNTI Internship
 
 ## 🔗 Live Demo
 [https://multimodal-agentic-rag.streamlit.app/](https://multimodal-agentic-rag.streamlit.app/)
@@ -16,11 +16,9 @@
 
 ## 📌 Overview
 
-A **Multimodal Agentic RAG system** built with a **Mixture of Experts (MoE)** architecture that reads enterprise documents — PDFs, PowerPoint presentations, and Word documents — extracting text, tables, embedded images, and drawn diagrams.
+**DocuSteel AI** is a **Multimodal Agentic RAG assistant** built with a **Mixture of Experts (MoE)** architecture for anyone working with documents — from students and researchers reading lecture notes and papers to teams managing reports, manuals, and presentations (PDF, PPTX, and DOCX).
 
-A **Google ADK Router Agent** classifies each incoming query (with multi-turn follow-up context), Python executes metadata- and namespace-filtered retrieval from **Pinecone**, and the chosen **Google ADK Specialist Expert** (`text_expert`, `visual_expert`, or `synthesis_expert`) answers directly — using **2 generation calls per question**.
-
-Built as part of the **Enterprise Intelligence Layer** project at **Tata Steel SNTI, Jamshedpur**.
+Originated during my AI Internship at **Tata Steel SNTI, Jamshedpur**, it extracts text, tables, embedded images, and drawn diagrams. A **Google ADK Router Agent** classifies each incoming query (with multi-turn follow-up context), Python executes metadata- and namespace-filtered retrieval from **Pinecone**, and the chosen **Google ADK Specialist Expert** (`text_expert`, `visual_expert`, or `synthesis_expert`) answers directly — using **2 generation calls per question**.
 
 ---
 

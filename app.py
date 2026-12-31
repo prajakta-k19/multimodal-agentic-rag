@@ -115,8 +115,8 @@ def api_chat(question: str, session_id: str | None, token: str) -> dict:
 
 # ── Page config ──────────────────────────────────────────────────
 st.set_page_config(
-    page_title="SNTI Document Intelligence",
-    page_icon="🏭",
+    page_title="DocuSteel AI",
+    page_icon="📄",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -202,8 +202,8 @@ for key, default in [
 #  SIDEBAR
 # ════════════════════════════════════════════════════════════════
 with st.sidebar:
-    st.markdown("## 🏭 SNTI Doc Intelligence")
-    st.caption("Multimodal Agentic RAG · Mixture of Experts")
+    st.markdown("## 📄 DocuSteel AI")
+    st.caption("Multimodal RAG · Built at Tata Steel SNTI")
     st.divider()
 
     # ── Authentication ──────────────────────────────────────────
