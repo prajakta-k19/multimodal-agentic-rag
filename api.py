@@ -34,9 +34,9 @@ from agent import (
 )
 
 app = FastAPI(
-    title="SNTI Multimodal Agentic RAG API",
+    title="DocuSteel AI — Multimodal Agentic RAG API",
     version="1.1.0",
-    description="FastAPI backend for document ingestion, management, auth, and ADK MoE chat.",
+    description="FastAPI backend for document ingestion, management, auth, and ADK MoE chat (built at Tata Steel SNTI).",
 )
 
 # ── Simple Auth (PBKDF2 + HMAC-SHA256 Bearer Tokens) ──────────────
