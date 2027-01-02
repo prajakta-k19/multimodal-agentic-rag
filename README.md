@@ -22,82 +22,26 @@ Originated during my AI Internship at **Tata Steel SNTI, Jamshedpur**, it extrac
 
 ---
 
-## 🏗️ System Architecture
+## 🏗️ How It Works (Architecture)
 
-### End-to-End Architecture
-
+### 1. Document Upload Flow
 ```mermaid
-flowchart TB
-    subgraph Client["Frontend Layer (app.py · Streamlit)"]
-        UI["Login / Register · File Upload · Chat UI"]
-        SafeRender["HTML Escaping + Badge Extractor + Word Streaming"]
-    end
-
-    subgraph API["API & Auth Layer (api.py · FastAPI)"]
-        Auth["PBKDF2 + HMAC-SHA256 Bearer Auth (/auth/login, /auth/register)"]
-        Guard["User Namespace Guard + Upload Size Limit (25 MB)"]
-        Worker["Non-Blocking Worker Pool (asyncio.to_thread)"]
-    end
-
-    subgraph Ingestion["Multimodal Ingestion Pipeline (agent.py)"]
-        Parse["Extract Text, Markdown Tables, Grouped Shapes & Images"]
-        Filter["Icon Filter (>=80x80px, >=5KB) + SHA-256 Deduplication"]
-        Cache["Disk Image Cache (rag_cache/)"]
-        Vision["Gemini Vision (gemini-3.5-flash-lite)"]
-        Embed["Embeddings (gemini-embedding-001 · 768-dim)"]
-    end
-
-    subgraph VectorDB["Pinecone Cloud Vector Store"]
-        NS["Per-User Namespace (namespace = authenticated user)"]
-    end
-
-    subgraph MoE["2-Call ADK Mixture-of-Experts Query Pipeline (agent.py)"]
-        Router["Call 1: ADK Router Agent\n(Classifies intent + resolves follow-up context)"]
-        Search["Code Retrieval (0 LLM calls)\nMetadata Filter: text | image | all"]
-        Experts["Call 2: Chosen ADK Expert\n(Text | Visual | Synthesis)"]
-        Session["ADK InMemorySessionService\n(Auto-recovers missing sessions)"]
-    end
-
-    UI -->|HTTPS + Bearer Token| Auth
-    Auth --> Guard --> Worker
-    Worker -->|POST /upload| Parse
-    Parse --> Filter
-    Filter -->|Cache Hit| Embed
-    Filter -->|Cache Miss| Vision --> Cache --> Embed
-    Embed -->|Deterministic ASCII IDs| NS
-
-    Worker -->|POST /chat| Router
-    Session <-->|Turn History| Router
-    Router -->|RouteDecision JSON| Search
-    Search <-->|Top-K Cosine Search| NS
-    Search --> Experts
-    Experts -->|Append Answer to History| Session
-    Experts --> SafeRender
+flowchart LR
+    A["User Logs In\n(Streamlit UI)"] --> B["Upload File\n(FastAPI Backend)"]
+    B --> C["Extract Content\nText, Tables & Diagrams"]
+    C --> D["Describe Images\nGemini Vision + Cache"]
+    D --> E[("Save in Pinecone\nUser's Private Space")]
 ```
 
-### Query & Follow-Up Flow (2 Generation Calls)
-
+### 2. Question & Answer Flow (2 AI Calls per Question)
 ```mermaid
-sequenceDiagram
-    actor User
-    participant UI as Streamlit (app.py)
-    participant API as FastAPI (api.py)
-    participant Router as ADK Router (Call 1)
-    participant DB as Pinecone (User Namespace)
-    participant Expert as ADK Expert (Call 2)
-
-    User->>UI: Ask question or follow-up
-    UI->>API: POST /chat (Bearer token + session_id)
-    API->>API: Verify token & ensure_session()
-    API->>Router: Run with user session history
-    Router-->>API: RouteDecision { expert, search_query, context_summary }
-    API->>DB: Embed search_query (768-dim) & query with metadata filter
-    DB-->>API: Top-K matching chunks (text, image, or both)
-    API->>Expert: Prompt with retrieved chunks + context_summary + question
-    Expert-->>API: Cited answer (or natural not-found response)
-    API->>Router: Append answer to session history for next turn
-    API-->>UI: { answer, session_id }
-    UI-->>User: Escaped text + Expert badge + Streamed reply
+flowchart LR
+    Q["User Question"] --> R["Call 1: ADK Router\nPicks Expert & Search Query"]
+    R --> S["Code Searches Pinecone\n(0 AI Calls)"]
+    S --> E1["🔵 Text Expert"]
+    S --> E2["🟢 Visual Expert"]
+    S --> E3["🟡 Synthesis Expert"]
+    E1 & E2 & E3 --> Ans["Call 2: Cited Answer\n+ Saved for Follow-ups"]
 ```
 
 ---
