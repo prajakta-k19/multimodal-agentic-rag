@@ -139,15 +139,6 @@ All document, session, and chat routes require `Authorization: Bearer <token>`.
 
 ---
 
-## 🧪 Running Tests
-
-All tests use mocked Gemini and Pinecone clients (zero API quota required):
-```bash
-python -m pytest -v
-```
-
----
-
 ## 📁 Project Structure
 
 ```
