@@ -49,9 +49,12 @@ flowchart LR
 ## ✨ Key Highlights
 
 - **Per-User Privacy:** Accounts use hashed passwords and signed Bearer tokens; every user's documents live in an isolated Pinecone namespace.
-- **Smart Multimodal Ingestion:** Extracts text, Markdown tables, grouped PowerPoint diagrams, and vector-heavy PDF pages. Skips small icons and duplicate images, and caches Gemini Vision descriptions locally.
+- **Smart Multimodal Ingestion:** Extracts full text chunks, Markdown tables, grouped PowerPoint diagrams, and vector-heavy PDF pages. Skips small icons and duplicate images, caches Gemini Vision descriptions locally, and deduplicates re-uploads using deterministic vector IDs.
 - **Fast, Cost-Efficient 2-Call Routing:** Only 2 AI generation calls per question (Router → Code Search → Expert), with per-call retries and automatic stop on daily quota limits.
-- **Multi-Turn Memory & Citations:** Remembers follow-up context across turns, recovers expired sessions automatically, and cites exact source files and page numbers.
+- **Multi-Turn Memory & Citations:** Remembers follow-up context across turns, recovers expired sessions automatically, and cites exact source files and page numbers without fabricating on missing info.
+- **Non-Blocking Uploads & Document Control:** Runs file processing in background worker threads so the API stays responsive, reports honest `success` / `partial` / `failed` status, and supports one-click document deletion.
+- **Safe & Resilient UI:** Enforces upload size limits (25 MB default), escapes raw HTML in responses, handles empty replies gracefully, and streams answers with color-coded expert badges.
+- **Decoupled & Container-Ready:** Clean separation between the FastAPI backend and Streamlit frontend, with Dockerfiles and `docker-compose.yml` for one-command deployment.
 
 ---
 
