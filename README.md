@@ -46,23 +46,12 @@ flowchart LR
 
 ---
 
-## ⚙️ How Each Stage Works
+## ✨ Key Highlights
 
-1. **Authentication & Multi-User Isolation (`api.py`, `app.py`)**
-   - Users register or sign in via `/auth/register` or `/auth/login`. Passwords are salted and hashed with `PBKDF2-HMAC-SHA256`, and sessions use `HMAC-SHA256` signed Bearer tokens.
-   - Every upload, list, delete, and chat request derives the user identity exclusively from the verified token and isolates all vectors inside `namespace = user_id` in Pinecone.
-
-2. **Non-Blocking Multimodal Ingestion (`api.py`, `agent.py`)**
-   - `POST /upload` enforces `MAX_UPLOAD_MB` (default `25 MB`) and runs ingestion in `asyncio.to_thread(...)` so the FastAPI event loop remains responsive for `/health` and `/chat`.
-   - **Text & Structure:** Extracts prose, Markdown-formatted tables (`PyMuPDF` `find_tables()`, `python-docx` tables, `python-pptx` tables), and grouped PowerPoint diagram shapes (`[Diagram Group]`), chunked into **500-word** segments with **50-word** overlap.
-   - **Visuals & Caching:** Filters out small icons (`< 80x80 px`, `< 10,000 px²`, `< 5 KB`, or thin divider lines), deduplicates identical images via SHA-256, renders vector-heavy PDF pages (`>= 10` drawings) when needed, and caches Gemini Vision descriptions in `rag_cache/`.
-   - **Stable Storage & Honest Reporting:** Stores full chunk text with deterministic ASCII vector IDs (`make_vector_id`), removes stale vectors for the same filename on re-upload, and returns a structured status (`success`, `partial`, or `failed`).
-
-3. **2-Call ADK Mixture-of-Experts Retrieval (`agent.py`)**
-   - **Call 1 — ADK Router:** Outputs a structured `RouteDecision` (`text_expert`, `visual_expert`, `synthesis_expert`, or `list_documents`) plus a self-contained `search_query` and `context_summary` for follow-up questions.
-   - **Code Search (0 LLM calls):** Python embeds `search_query` with `gemini-embedding-001` (768 dimensions) and queries Pinecone with metadata filtering (`type == "text"` top-5, `type == "image"` top-5, or all chunks top-10).
-   - **Call 2 — ADK Specialist Expert:** Generates the final answer strictly from the retrieved chunks with `[Source: <filename>, Page: <page>]` citations (or a natural "not mentioned" reply without false citations).
-   - **Reliability & Safety:** Retries only the individual failed call on transient `503`/per-minute `429` errors, stops immediately (`QuotaExhaustedError`, 0 retries) on daily quota exhaustion, auto-creates missing chat sessions, and escapes HTML before rendering.
+- **Per-User Privacy:** Accounts use hashed passwords and signed Bearer tokens; every user's documents live in an isolated Pinecone namespace.
+- **Smart Multimodal Ingestion:** Extracts text, Markdown tables, grouped PowerPoint diagrams, and vector-heavy PDF pages. Skips small icons and duplicate images, and caches Gemini Vision descriptions locally.
+- **Fast, Cost-Efficient 2-Call Routing:** Only 2 AI generation calls per question (Router → Code Search → Expert), with per-call retries and automatic stop on daily quota limits.
+- **Multi-Turn Memory & Citations:** Remembers follow-up context across turns, recovers expired sessions automatically, and cites exact source files and page numbers.
 
 ---
 
@@ -70,14 +59,14 @@ flowchart LR
 
 | Layer | Technology | Purpose |
 |------|------------|---------|
-| **LLM & Vision** | Google Gemini (`gemini-3.5-flash-lite`, configurable in `.env`) | ADK router, specialist experts, and diagram/image descriptions |
+| **LLM & Vision** | Google Gemini (`gemini-3.5-flash-lite`) | ADK router, specialist experts, and diagram/image descriptions |
 | **Embeddings** | `gemini-embedding-001` | 768-dimensional semantic vectors |
-| **Agent Framework** | Google ADK (`Agent`, `Runner`, `InMemorySessionService`) | Router + 3 specialist experts + multi-turn session memory |
+| **Agent Framework** | Google ADK | Router + 3 specialist experts + session memory |
 | **Vector Store** | Pinecone | Cloud cosine similarity search with metadata filters & user namespaces |
 | **Document Parsing** | `PyMuPDF`, `python-pptx`, `python-docx`, `Pillow` | Text, tables, grouped shapes, vector-page rendering, and image extraction |
-| **Backend API** | FastAPI + Uvicorn | Non-blocking REST API + PBKDF2/HMAC Bearer authentication |
+| **Backend API** | FastAPI + Uvicorn | Non-blocking REST API + Bearer authentication |
 | **Frontend UI** | Streamlit + `httpx` | Decoupled chat interface with expert badges, upload, and delete |
-| **Containers** | Docker & Docker Compose | Multi-service deployment (`Dockerfile.backend`, `Dockerfile.frontend`) |
+| **Containers** | Docker & Docker Compose | Multi-service deployment |
 
 ---
 
@@ -91,7 +80,7 @@ pip install -r requirements.txt
 ```
 
 ### 2. Configure environment variables
-Copy `.env.example` to `.env` and add your keys:
+Copy `.env.example` to `.env` and add your API keys:
 ```bash
 cp .env.example .env
 # Windows PowerShell: Copy-Item .env.example .env
@@ -99,7 +88,7 @@ cp .env.example .env
 
 > Create a Pinecone index named `multimodal-rag` with **768 dimensions** and **cosine** metric.
 
-### 3. Run the FastAPI backend & Streamlit frontend
+### 3. Start the Backend & Frontend
 Terminal 1 (backend):
 ```bash
 python -m uvicorn api:app --host 0.0.0.0 --port 8000
@@ -110,14 +99,10 @@ Terminal 2 (frontend):
 python -m streamlit run app.py
 ```
 
-### 4. Run with Docker Compose
+### 4. Or run with Docker Compose
 ```bash
-cp .env.example .env
-# Add your GOOGLE_API_KEY, PINECONE_API_KEY, and AUTH_SECRET to .env
 docker compose up --build
 ```
-- Backend API: `http://localhost:8000/health`
-- Frontend UI: `http://localhost:8501`
 
 ---
 
@@ -135,7 +120,7 @@ All document, session, and chat routes require `Authorization: Bearer <token>`.
 | `GET` | `/list` or `/documents` | Bearer | List ingested documents in the user's namespace |
 | `DELETE` | `/delete` or `/documents/{doc_id}` | Bearer | Delete a document's vectors from the user's namespace |
 | `POST` | `/sessions` | Bearer | Create a new ADK conversation session |
-| `POST` | `/chat` | Bearer | Query the 2-call MoE pipeline (auto-creates missing sessions) |
+| `POST` | `/chat` | Bearer | Query the 2-call MoE pipeline |
 
 ---
 
@@ -145,9 +130,7 @@ All document, session, and chat routes require `Authorization: Bearer <token>`.
 multimodal-agentic-rag/
 ├── agent.py              # Ingestion pipeline + 2-call ADK MoE router & experts
 ├── api.py                # FastAPI backend (auth, non-blocking upload, chat, CRUD)
-├── app.py                # Decoupled Streamlit UI (calls only FastAPI)
-├── tests/
-│   └── test_app_and_agent.py
+├── app.py                # Decoupled Streamlit UI
 ├── Dockerfile.backend
 ├── Dockerfile.frontend
 ├── docker-compose.yml
